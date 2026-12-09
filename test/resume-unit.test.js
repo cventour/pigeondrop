@@ -291,7 +291,7 @@ test('scanPartials leaves upper-case .PART files alone: only lower-case new-styl
 const rc = {};
 vm.runInNewContext(fs.readFileSync(path.join(import.meta.dirname, '..', 'public', 'resume-client.js'), 'utf8')
   + ';this.newUploadId = newUploadId; this.backoffDelay = backoffDelay; this.RETRY_GIVE_UP_MS = RETRY_GIVE_UP_MS;'
-  + 'this.classifyFailure = classifyFailure; this.onMismatch = onMismatch; this.resumedText = resumedText;', rc);
+  + 'this.classifyFailure = classifyFailure; this.onMismatch = onMismatch; this.resumedText = resumedText; this.shouldWatchStall = shouldWatchStall;', rc);
 
 test('newUploadId: 32 lowercase hex from 16 bytes of the given source', () => {
   let asked = 0;
@@ -319,7 +319,7 @@ test('classifyFailure: the table', () => {
   assert.equal(c({ stalled: true }), 'retry');
   assert.equal(c({ status: 500 }), 'retry');
   assert.equal(c({ status: 503, error: 'busy' }), 'retry');
-  assert.equal(c({ status: 507, error: 'not enough free disk space' }), 'retry');
+  assert.equal(c({ status: 507, error: 'not enough free disk space' }), 'fatal');
   assert.equal(c({ status: 502, error: 'scan failed' }), 'verdict');
   assert.equal(c({ status: 502 }), 'retry');
   assert.equal(c({ status: 422 }), 'verdict');
@@ -345,4 +345,10 @@ test('resumedText', () => {
   assert.equal(rc.resumedText(2), 'resumed twice');
   assert.equal(rc.resumedText(3), 'resumed 3 times');
   assert.equal(rc.resumedText(12), 'resumed 12 times');
+});
+
+test('shouldWatchStall: only a request that has bytes to send can stall', () => {
+  assert.equal(rc.shouldWatchStall(1), true);
+  assert.equal(rc.shouldWatchStall(10 * 1024 * 1024), true);
+  assert.equal(rc.shouldWatchStall(0), false);
 });

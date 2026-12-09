@@ -1087,10 +1087,9 @@ function upload(file, card, mode) {
   // Throw away what the server holds (as far as we can tell) and begin again.
   const restartFresh = (why) => {
     st.id = newUploadId((a) => crypto.getRandomValues(a));
-    const lost = st.held > 0 || st.allSent;
     st.held = 0; st.resumes = 0; st.started = false; st.allSent = false;
     st.mismatchRetried = false; st.resumedAt = null;
-    st.why = lost ? why : '';
+    st.why = why;
     send(0);
   };
 
@@ -1151,13 +1150,15 @@ function upload(file, card, mode) {
     xhr.open('PUT', resuming ? st.url(true, offset) : base + '?id=' + st.id + '&size=' + size
       + '&lastModified=' + file.lastModified + (mode ? '&mode=' + mode : ''));
     st.started = true;
-    if (resuming && (offset > 0 || st.allSent)) {
+    const empty = offset >= size;          // nothing to send: only ask for the result
+    if (resuming && offset > 0 && !empty) {
       st.resumes++;
       st.resumedAt = pctOf(offset);
     }
     st.held = offset;
     clearAlerts();
     draw(0);
+    if (empty) { pct.textContent = scanOn ? 'scanning…' : 'finishing…'; if (st.resumes) note.textContent = resumedText(st.resumes) + ' · all ' + fmtSize(size) + ' is on the server'; }
 
     let stalled = false;
     const armStall = () => {
@@ -1166,7 +1167,7 @@ function upload(file, card, mode) {
     };
     xhr.upload.onprogress = (e) => {
       if (st.xhr !== xhr) return;
-      armStall();
+      if (shouldWatchStall(size - offset)) armStall();
       if (e.loaded > 0) { st.failingSince = null; st.attempt = 0; st.mismatchRetried = false; }
       draw(e.loaded);
     };
@@ -1212,7 +1213,7 @@ function upload(file, card, mode) {
         stop(m);
       }
     };
-    armStall();
+    if (shouldWatchStall(size - offset)) armStall();
     xhr.send(file.slice(offset));
   };
 

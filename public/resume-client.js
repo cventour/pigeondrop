@@ -32,6 +32,7 @@ function classifyFailure({ status, error, networkError, stalled }) {
   if (status === 409 && error === 'resume mismatch') return 'mismatch';
   if (status === 404 && error === 'unknown upload') return 'unknown';
   if (status === 422 || (status === 502 && error === 'scan failed')) return 'verdict';
+  if (status === 507) return 'fatal';   // disk full: say so, let the person decide
   if (status >= 500) return 'retry';
   return 'fatal';
 }
@@ -47,4 +48,10 @@ function resumedText(n) {
   if (n === 1) return 'resumed once';
   if (n === 2) return 'resumed twice';
   return 'resumed ' + n + ' times';
+}
+
+// A request with an empty body fires no upload progress events, and the server
+// may hold it for as long as a scan takes, so silence there is not a stall.
+function shouldWatchStall(bodyBytes) {
+  return bodyBytes > 0;
 }
