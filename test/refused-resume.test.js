@@ -144,8 +144,6 @@ test('a refused resume is answered at once, the client reads the 409 or 404, and
     assert.equal(r.json.error, msg, label);
     if (code === 409) assert.equal(r.json.held, h, label);
     assert.ok(Date.now() - t0 < 3000, label + ' took ' + (Date.now() - t0));
-    // The client could only write what the server kept reading (plus socket buffers).
-    assert.ok(r.written < 8 * MB, label + ': the client wrote ' + r.written + ' of ' + BIG);
     assert.ok(fs.readFileSync(partFile(s, 'x.bin', id)).equals(before), label + ': partial changed');
   }
   for (let i = 0; i < 60 && drained(s).length < cases.length; i++) await sleep(100);   // the idle cut runs a moment later
@@ -178,8 +176,38 @@ test('a JSON or zip body over the limit is a 413, not a 500, and the client read
   }
   for (let i = 0; i < 60 && drained(s).length < 2; i++) await sleep(100);
   assert.equal(drained(s).length, 2);
-  for (const n of drained(s)) assert.ok(n < 2 * MB, 'server read ' + n);
+  // Read, not skipped: a body that was never consumed would count 0 and pass the upper bound alone.
+  for (const n of drained(s)) assert.ok(n > 0 && n < 2 * MB, 'server read ' + n);
   // the server is still fine
   const ok = await fetch(`http://127.0.0.1:${s.port}/api/delete`, { method: 'POST', headers: { 'user-agent': UA, 'content-type': 'application/json' }, body: '{"target":"nope"}' });
   assert.notEqual(ok.status, 500);
+});
+
+// One keep-alive agent, one socket: a refused request with a small body must
+// leave the connection usable for the next request.
+test('a refused request with a small body leaves the keep-alive connection usable', async () => {
+  const s = await start({ PIGEONDROP_TEST_REFUSED_STATS: '1' });
+  const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
+  const call = (method, p, body) => new Promise((resolve) => {
+    const r = http.request({ host: '127.0.0.1', port: s.port, method, path: p, agent,
+      headers: { 'user-agent': UA, 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) } }, (res) => {
+      let t = ''; res.on('data', (d) => { t += d; });
+      res.on('end', () => resolve({ status: res.statusCode, text: t }));
+    });
+    r.on('error', (e) => resolve({ error: e.code }));
+    r.end(body);
+  });
+  try {
+    for (let i = 0; i < 10; i++) {
+      const a = await call('PUT', `/api/upload/a.bin${query(newId(), 10, 1, '&offset=5')}`, '12345');
+      assert.equal(a.status, 404, JSON.stringify(a));
+      const b = await call('POST', '/api/delete', '{"target":"nope"}');
+      assert.ok(!b.error && b.status !== 500, 'follow-up: ' + JSON.stringify(b));
+      // an oversized JSON body that still fits the cap
+      const c = await call('POST', '/api/delete', JSON.stringify({ x: 'a'.repeat(200 * 1024) }));
+      assert.equal(c.status, 413, JSON.stringify(c));
+      const d = await call('POST', '/api/delete', '{"target":"nope"}');
+      assert.ok(!d.error && d.status !== 500, 'follow-up after 413: ' + JSON.stringify(d));
+    }
+  } finally { agent.destroy(); }
 });

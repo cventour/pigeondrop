@@ -872,20 +872,35 @@ const TEST_REFUSED_STATS = process.env.PIGEONDROP_TEST_REFUSED_STATS === '1';
 const REFUSED_READ_MAX = 1024 * 1024;      // body bytes read and dropped after a refusal
 const REFUSED_IDLE_MS = 2000;              // or this long without any
 
-// Answers a refused request now, instead of after its body. The body is read and dropped for a little (up to a byte cap or a short
-// idle), so the client is still reading when the answer arrives; then, once the
-// answer has flushed, the connection is half-closed (FIN, not a reset that could
-// eat the answer) and destroyed a moment later.
+// Answers a refused request now, instead of after its body. The body is read
+// and dropped, so the client can still read the answer.
+// - A body that fits the cap (Content-Length known): normal keep-alive answer,
+//   the body is discarded, and the connection stays usable for the next request.
+// - Anything else (large or unknown length): read up to the cap or a short
+//   idle; if the body still has not ended, half-close (FIN, not a reset that
+//   could eat the answer) and destroy a moment later. A body that does end
+//   first leaves the connection alone, as above. No Connection: close header:
+//   Node would then reset the socket the moment the answer is flushed, before
+//   a client that is still writing has read it.
 function replyAndClose(req, res, code, body) {
   if (res.headersSent || res.destroyed) return;
+  const cl = req.headers['content-length'];
+  const small = /^[0-9]{1,16}$/.test(cl || '') && Number(cl) <= REFUSED_READ_MAX;
   json(res, code, body);
   if (req.complete) return;
   if (!req.socket || req.socket.destroyed) return;
   let n = 0, done = false;
+  const stat = () => { if (TEST_REFUSED_STATS) console.error('refused-read ' + n); };
+  // Its own timer, not req.setTimeout: Node swaps the socket's timer when the answer is sent.
+  let idle;
+  const bump = () => { clearTimeout(idle); if (!done) idle = setTimeout(small ? gone : finish, REFUSED_IDLE_MS); };
+  const gone = () => { done = true; stat(); req.socket?.destroy(); };   // a small body that stalls
+  const onData = (c) => { n += c.length; if (!small && n >= REFUSED_READ_MAX) finish(); else bump(); };
   const finish = () => {
     if (done) return; done = true; clearTimeout(idle);
     req.off('data', onData); req.pause();
-    if (TEST_REFUSED_STATS) console.error('refused-read ' + n);
+    stat();
+    if (small || req.complete) return;   // the body ended: the socket is clean, Node keeps it
     const end = () => {
       const sock = req.socket;
       if (!sock || sock.destroyed) return;
@@ -895,13 +910,11 @@ function replyAndClose(req, res, code, body) {
     if (res.writableFinished) end(); else res.once('finish', end);
     setTimeout(() => req.socket?.destroy(), 5000).unref();   // a client that never reads the answer
   };
-  const onData = (c) => { n += c.length; if (n >= REFUSED_READ_MAX) finish(); else bump(); };
   req.on('data', onData);
   req.once('end', finish);
-  req.once('close', finish);
-  // Its own timer, not req.setTimeout: Node swaps the socket's timer when the answer is sent.
-  let idle = setTimeout(finish, REFUSED_IDLE_MS);
-  const bump = () => { clearTimeout(idle); if (!done) idle = setTimeout(finish, REFUSED_IDLE_MS); };
+  req.once('close', () => { if (!done) { done = true; clearTimeout(idle); stat(); } });
+  req.resume();                     // a paused request (readBody's 413) does not flow by itself
+  bump();
 }
 
 // After a refusal that stops reading the body (507, 413): read and discard the
