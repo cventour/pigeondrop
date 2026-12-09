@@ -1,0 +1,527 @@
+// Resumable upload tests (server side). The server runs as a child process
+// against a temp folder, as in activity.test.js; HEAD, explicit Content-Length,
+// chunked bodies and dropped sockets go through node:http directly.
+import { test, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import net from 'node:net';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import http from 'node:http';
+import crypto from 'node:crypto';
+
+const SERVER = path.join(import.meta.dirname, '..', 'server.js');
+const UA = 'pigeon-test/1.0';
+const procs = [], dirs = [], servers = [];
+
+const freePort = () => new Promise((res) => {
+  const s = net.createServer().listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => res(port)); });
+});
+
+async function start(env = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pd-'));
+  dirs.push(dir);
+  const port = await freePort();
+  const proc = spawn(process.execPath, [SERVER], {
+    env: { ...process.env, REPO_ROOT: path.join(dir, 'files'), SETTINGS_FILE: path.join(dir, 'state', 'settings.json'),
+           PORT: String(port), HOST: '127.0.0.1', ...env },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  procs.push(proc);
+  let err = '';
+  proc.stderr.on('data', (d) => { err += d; });
+  await new Promise((res, rej) => {
+    proc.stdout.on('data', (d) => { if (String(d).includes('serving')) res(); });
+    proc.on('exit', () => rej(new Error('server exited: ' + err)));
+  });
+  fs.mkdirSync(path.join(dir, 'state'), { recursive: true });
+  const base = `http://127.0.0.1:${port}`;
+  const logFile = path.join(dir, 'state', 'activity.log');
+  const call = (p, o = {}) => fetch(base + p, { ...o, headers: { 'user-agent': UA, ...o.headers } });
+  const lines = () => fs.existsSync(logFile)
+    ? fs.readFileSync(logFile, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
+  const put = (p, body, q = '') => call('/api/upload' + p + q, { method: 'PUT', body });
+  return { dir, root: path.join(dir, 'files'), port, logFile, call, lines, put, proc };
+}
+
+// A fake ICAP server that replies at once. `reply` is the raw response head.
+function fakeIcap(reply) {
+  const server = net.createServer((sock) => {
+    sock.on('error', () => {});
+    let buf = '';
+    sock.on('data', (c) => { buf += c.toString('latin1'); if (buf.includes('REQMOD')) sock.write(reply); });
+  });
+  servers.push(server);
+  return new Promise((res) => server.listen(0, '127.0.0.1', () => res({ server, port: server.address().port })));
+}
+const BLOCK = 'ICAP/1.0 200 OK\r\nX-Response-Info: Blocked\r\nX-Response-Desc: Malware found\r\n' +
+  'X-Infection-Found: Type=0; Resolution=2; Threat=EICAR-Test;\r\nEncapsulated: res-hdr=0, res-body=10\r\n\r\n';
+const FAULT = 'ICAP/1.0 500 Server Error\r\n\r\n';
+
+// A fake ICAP server that reads the whole chunked body, records what it was
+// sent, waits `delay` ms, then answers 204 (clean).
+function recordingIcap(delay = 0) {
+  const seen = { reqmods: 0, sizes: [], hashes: [], declared: [] };
+  const server = net.createServer((sock) => {
+    sock.on('error', () => {});
+    let buf = Buffer.alloc(0);
+    let counted = false;
+    sock.on('data', (c) => {
+      buf = Buffer.concat([buf, c]);
+      const he = buf.indexOf('\r\n\r\n');
+      if (he === -1) return;
+      const head = buf.subarray(0, he).toString('latin1');
+      if (!counted) { counted = true; seen.reqmods++; }
+      const off = Number(/req-body=(\d+)/.exec(head)[1]);
+      let p = he + 4 + off;                         // start of the chunked body
+      const parts = [];
+      for (;;) {
+        const le = buf.indexOf('\r\n', p);
+        if (le === -1) return;                      // need more
+        const n = parseInt(buf.subarray(p, le).toString('latin1'), 16);
+        if (n === 0) break;
+        if (buf.length < le + 2 + n + 2) return;
+        parts.push(buf.subarray(le + 2, le + 2 + n));
+        p = le + 2 + n + 2;
+      }
+      const body = Buffer.concat(parts);
+      seen.sizes.push(body.length);
+      seen.hashes.push(crypto.createHash('sha256').update(body).digest('hex'));
+      seen.declared.push(Number(/Content-Length: (\d+)/.exec(buf.subarray(0, he + 4 + off).toString('latin1'))[1]));
+      buf = Buffer.alloc(0);
+      counted = false;
+      setTimeout(() => sock.write('ICAP/1.0 204 No Content\r\n\r\n'), delay);
+    });
+  });
+  servers.push(server);
+  return new Promise((res) => server.listen(0, '127.0.0.1', () => res({ server, port: server.address().port, seen })));
+}
+
+async function scanner(s, port, extra = {}) {
+  const r = await s.call('/api/settings', { method: 'PUT',
+    body: JSON.stringify({ icap: { enabled: true, host: '127.0.0.1', port, ...extra } }) });
+  assert.equal(r.status, 200);
+}
+
+after(() => {
+  for (const p of procs) p.kill();
+  for (const sv of servers) sv.close();
+  for (const d of dirs) fs.rmSync(d, { recursive: true, force: true });
+});
+
+const sha = (b) => crypto.createHash('sha256').update(b).digest('hex');
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const newId = () => crypto.randomBytes(16).toString('hex');
+const MB = 1024 * 1024;
+
+// A raw request. `send` gets the request and may write however it likes; with
+// a plain `body` the request is sent whole with an explicit Content-Length.
+function raw(s, method, p, { headers = {}, body = null, send = null } = {}) {
+  return new Promise((resolve, reject) => {
+    const h = { 'user-agent': UA, ...headers };
+    if (body && !send && !h['transfer-encoding'] && h['content-length'] === undefined) h['content-length'] = body.length;
+    const req = http.request({ host: '127.0.0.1', port: s.port, method, path: p, headers: h, agent: false }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8');
+        let j = null; try { j = JSON.parse(text); } catch {}
+        resolve({ status: res.statusCode, headers: res.headers, text, json: j });
+      });
+    });
+    req.on('error', reject);
+    if (send) send(req); else req.end(body);
+  });
+}
+
+const query = (id, size, lm, extra = '') => `?id=${id}&size=${size}&lastModified=${lm}${extra}`;
+const head = (s, name, id, size, lm) => raw(s, 'HEAD', `/api/upload/${name}${query(id, size, lm)}`);
+const putRaw = (s, name, id, buf, lm, { offset = null, mode = null, headers = {} } = {}) =>
+  raw(s, 'PUT', `/api/upload/${name}${query(id, buf.length + (offset || 0), lm)}${offset === null ? '' : `&offset=${offset}`}${mode ? `&mode=${mode}` : ''}`,
+    { body: buf, headers });
+
+// Send `buf` as a PUT of the whole file (or from `offset`), then drop the
+// socket after `n` bytes. Resolves once the bytes are written to the socket.
+function dropAfter(s, name, id, total, lm, offset, n, { mode = null, keepOpen = false } = {}) {
+  return new Promise((resolve, reject) => {
+    const slice = total.subarray(offset);
+    const req = http.request({ host: '127.0.0.1', port: s.port, method: 'PUT', agent: false,
+      path: `/api/upload/${name}${query(id, total.length, lm)}${offset ? `&offset=${offset}` : ''}${mode ? `&mode=${mode}` : ''}`,
+      headers: { 'user-agent': UA, 'content-length': slice.length } });
+    req.on('error', () => {});
+    req.on('response', () => {});
+    req.write(slice.subarray(0, n), (err) => {
+      if (err) return reject(err);
+      if (!keepOpen) req.destroy();
+      resolve(req);
+    });
+  });
+}
+
+// What the server says it holds, once it has stopped changing.
+async function held(s, name, id, size, lm) {
+  let last = -2;
+  for (let i = 0; i < 100; i++) {
+    const r = await head(s, name, id, size, lm);
+    const v = r.status === 200 ? Number(r.headers['x-upload-offset']) : -1;
+    if (v === last) return v;
+    last = v;
+    await sleep(60);
+  }
+  throw new Error('offset never settled');
+}
+
+const leftovers = (s) => {
+  const out = [];
+  const walk = (d) => { for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+    if (e.isDirectory()) walk(path.join(d, e.name)); else if (/\.part(\.json)?(\.tmp)?$/.test(e.name)) out.push(e.name); } };
+  walk(s.root);
+  return out;
+};
+const partFile = (s, name, id) => path.join(s.root, `${name}.${id}.part`);
+
+test('two parts: a dropped upload resumes from what the server holds and finishes once', async () => {
+  const s = await start();
+  const buf = crypto.randomBytes(3 * MB), id = newId(), lm = 1700000000000;
+  await dropAfter(s, 'big.bin', id, buf, lm, 0, 1.2 * MB | 0);
+  const h = await held(s, 'big.bin', id, buf.length, lm);
+  assert.ok(h > 0 && h < buf.length, `held ${h}`);
+  const r = await putRaw(s, 'big.bin', id, buf.subarray(h), lm, { offset: h });
+  assert.equal(r.status, 200, r.text);
+  assert.deepEqual([r.json.ok, r.json.name, r.json.size, r.json.scan], [true, 'big.bin', buf.length, 'off']);
+  assert.equal(sha(fs.readFileSync(path.join(s.root, 'big.bin'))), sha(buf));
+  assert.deepEqual(leftovers(s), []);
+  assert.equal((await head(s, 'big.bin', id, buf.length, lm)).status, 404);
+});
+
+test('three parts, and a resume at offset 0 after a drop that held nothing', async () => {
+  const s = await start();
+  const buf = crypto.randomBytes(3 * MB), id = newId(), lm = 5;
+  await dropAfter(s, 'a.bin', id, buf, lm, 0, 0);       // nothing sent before the drop
+  await sleep(150);
+  assert.equal(await held(s, 'a.bin', id, buf.length, lm), 0);
+  await dropAfter(s, 'a.bin', id, buf, lm, 0, 1 * MB);  // same id, offset absent: resumes at 0
+  const h1 = await held(s, 'a.bin', id, buf.length, lm);
+  assert.ok(h1 > 0 && h1 < buf.length);
+  await dropAfter(s, 'a.bin', id, buf, lm, h1, 1 * MB, {});
+  const h2 = await held(s, 'a.bin', id, buf.length, lm);
+  assert.ok(h2 > h1 && h2 < buf.length, `${h1} ${h2}`);
+  const r = await putRaw(s, 'a.bin', id, buf.subarray(h2), lm, { offset: h2 });
+  assert.equal(r.status, 200, r.text);
+  assert.equal(sha(fs.readFileSync(path.join(s.root, 'a.bin'))), sha(buf));
+  assert.deepEqual(leftovers(s), []);
+});
+
+test('HEAD answers 200 with the offset for a match and the same empty 404 for anything else', async () => {
+  const s = await start();
+  const buf = crypto.randomBytes(2 * MB), id = newId(), lm = 77;
+  await dropAfter(s, 'h.bin', id, buf, lm, 0, 700000);
+  const h = await held(s, 'h.bin', id, buf.length, lm);
+  const ok = await head(s, 'h.bin', id, buf.length, lm);
+  assert.equal(ok.status, 200);
+  assert.equal(ok.headers['x-upload-offset'], String(h));
+  for (const r of [
+    await head(s, 'h.bin', newId(), buf.length, lm),            // unknown id
+    await head(s, 'other.bin', id, buf.length, lm),             // other path
+    await head(s, 'h.bin', id, buf.length + 1, lm),             // wrong size
+    await head(s, 'h.bin', id, buf.length, lm + 1),             // wrong lastModified
+    await head(s, 'sub/h.bin', id, buf.length, lm),
+  ]) { assert.equal(r.status, 404); assert.equal(r.text, ''); assert.equal(r.headers['x-upload-offset'], undefined); }
+  assert.equal((await raw(s, 'HEAD', '/api/upload/h.bin?id=nope&size=1&lastModified=1')).status, 400);
+  assert.equal((await raw(s, 'HEAD', '/api/upload/h.bin')).status, 404);
+});
+
+test('a resume that does not line up is refused and the partial is never touched', async () => {
+  const s = await start();
+  const buf = crypto.randomBytes(2 * MB), id = newId(), lm = 9;
+  await dropAfter(s, 'x.bin', id, buf, lm, 0, 800000);
+  const h = await held(s, 'x.bin', id, buf.length, lm);
+  const before = fs.readFileSync(partFile(s, 'x.bin', id));
+  assert.equal(before.length, h);
+  const same = () => assert.ok(fs.readFileSync(partFile(s, 'x.bin', id)).equals(before), 'partial changed');
+
+  // wrong id
+  let r = await putRaw(s, 'x.bin', newId(), buf.subarray(h), lm, { offset: h });
+  assert.equal(r.status, 404); assert.deepEqual(r.json, { error: 'unknown upload' }); same();
+  // offset without an id
+  r = await raw(s, 'PUT', `/api/upload/x.bin?offset=${h}`, { body: buf.subarray(h) });
+  assert.equal(r.status, 400); same();
+  // the id, but for a different path
+  r = await putRaw(s, 'y.bin', id, buf.subarray(h), lm, { offset: h });
+  assert.equal(r.status, 404); same();
+  assert.ok(!fs.existsSync(path.join(s.root, 'y.bin.' + id + '.part')));
+  // offset too low and too high
+  for (const off of [h - 100, h + 100]) {
+    r = await putRaw(s, 'x.bin', id, buf.subarray(off), lm, { offset: off });
+    assert.equal(r.status, 409); assert.deepEqual(r.json, { error: 'resume mismatch', held: h }); same();
+  }
+  // size and lastModified changed
+  r = await raw(s, 'PUT', `/api/upload/x.bin${query(id, buf.length + 1, lm)}&offset=${h}`, { body: buf.subarray(h) });
+  assert.equal(r.status, 409); assert.equal(r.json.held, h); same();
+  r = await raw(s, 'PUT', `/api/upload/x.bin${query(id, buf.length, lm + 1)}&offset=${h}`, { body: buf.subarray(h) });
+  assert.equal(r.status, 409); same();
+  // a second id on the same filename gets its own partial and leaves the first alone
+  const id2 = newId();
+  await dropAfter(s, 'x.bin', id2, buf, lm, 0, 300000);
+  await held(s, 'x.bin', id2, buf.length, lm);
+  assert.ok(fs.existsSync(partFile(s, 'x.bin', id2)));
+  same();
+  // and the log never holds either id
+  const log = fs.readFileSync(s.logFile, 'utf8');
+  assert.ok(!log.includes(id) && !log.includes(id2));
+  // the real resume still works
+  r = await putRaw(s, 'x.bin', id, buf.subarray(h), lm, { offset: h });
+  assert.equal(r.status, 200, r.text);
+  assert.equal(sha(fs.readFileSync(path.join(s.root, 'x.bin'))), sha(buf));
+});
+
+test('bad parameters are 400 over HTTP and create nothing', async () => {
+  const s = await start();
+  const id = newId();
+  const bad = [
+    `?id=a&id=b&size=1&lastModified=1`,
+    `?id=${id}&id=${id}&size=1&lastModified=1`,
+    `?id=%2e%2e%2f%2e%2e%2fetc&size=1&lastModified=1`,
+    `?id=%00${id.slice(1)}&size=1&lastModified=1`,
+    `?id=${id.toUpperCase()}&size=1&lastModified=1`,
+    `?id=${id}&size=1`,
+    `?id=${id}&lastModified=1`,
+    `?id=${id}&size=-1&lastModified=1`,
+    `?id=${id}&size=1&lastModified=1&offset=`,
+    `?id=${id}&size=1&lastModified=1&offset=1.5`,
+    `?id=${id}&size=99999999999999999&lastModified=1`,
+    `?size=1&lastModified=1`,
+    `?offset=1`,
+  ];
+  for (const q of bad) {
+    const r = await raw(s, 'PUT', '/api/upload/v.bin' + q, { body: Buffer.from('x') });
+    assert.equal(r.status, 400, q);
+    assert.equal(typeof r.json.error, 'string');
+    assert.ok(!r.text.includes(id), 'error body must not echo the id');
+  }
+  assert.deepEqual(fs.readdirSync(s.root), []);
+  assert.deepEqual(fs.readdirSync(s.dir).sort(), ['files', 'state']);
+  // a path that tries to climb out stays inside the root
+  const r = await raw(s, 'PUT', `/api/upload/..%2f..%2fescape.bin${query(id, 1, 1)}`, { body: Buffer.from('x') });
+  assert.equal(r.status, 200);
+  assert.deepEqual(fs.readdirSync(s.dir).sort(), ['files', 'state']);
+  assert.ok(fs.existsSync(path.join(s.root, 'escape.bin')));
+});
+
+test('Content-Length rules for id uploads', async () => {
+  const s = await start();
+  const buf = crypto.randomBytes(1 * MB), id = newId(), lm = 3;
+  // chunked first PUT: no Content-Length
+  let r = await raw(s, 'PUT', `/api/upload/c.bin${query(id, buf.length, lm)}`,
+    { headers: { 'transfer-encoding': 'chunked' }, body: buf });
+  assert.equal(r.status, 411);
+  // a first PUT whose length is not the size
+  r = await raw(s, 'PUT', `/api/upload/c.bin${query(id, buf.length + 1, lm)}`, { body: buf });
+  assert.equal(r.status, 400);
+  assert.deepEqual(leftovers(s), []);
+  // start properly, drop, then break the rules on the resume
+  await dropAfter(s, 'c.bin', id, buf, lm, 0, 300000);
+  const h = await held(s, 'c.bin', id, buf.length, lm);
+  r = await raw(s, 'PUT', `/api/upload/c.bin${query(id, buf.length, lm)}&offset=${h}`,
+    { headers: { 'transfer-encoding': 'chunked' }, body: buf.subarray(h) });
+  assert.equal(r.status, 411);
+  r = await raw(s, 'PUT', `/api/upload/c.bin${query(id, buf.length, lm)}&offset=${h}`, { body: buf.subarray(h + 1) });
+  assert.equal(r.status, 400);
+  r = await raw(s, 'PUT', `/api/upload/c.bin${query(id, buf.length, lm)}&offset=${h}`, { body: Buffer.concat([buf.subarray(h), Buffer.from('x')]) });
+  assert.equal(r.status, 400);
+  assert.equal(fs.statSync(partFile(s, 'c.bin', id)).size, h, 'no byte was appended by a refused request');
+  // the exact length is accepted and the file ends up exactly `size` long
+  r = await putRaw(s, 'c.bin', id, buf.subarray(h), lm, { offset: h });
+  assert.equal(r.status, 200);
+  assert.equal(fs.statSync(path.join(s.root, 'c.bin')).size, buf.length);
+});
+
+test('an upload in three PUTs is scanned once, as the whole file', async () => {
+  const s = await start();
+  const ic = await recordingIcap();
+  await scanner(s, ic.port);
+  const buf = crypto.randomBytes(3 * MB), id = newId(), lm = 11;
+  await dropAfter(s, 'scan.bin', id, buf, lm, 0, 1 * MB);
+  const h1 = await held(s, 'scan.bin', id, buf.length, lm);
+  await dropAfter(s, 'scan.bin', id, buf, lm, h1, 1 * MB);
+  const h2 = await held(s, 'scan.bin', id, buf.length, lm);
+  assert.equal(ic.seen.reqmods, 0, 'nothing is scanned while the file is incomplete');
+  const r = await putRaw(s, 'scan.bin', id, buf.subarray(h2), lm, { offset: h2 });
+  assert.equal(r.status, 200, r.text);
+  assert.equal(r.json.scan, 'clean');
+  assert.equal(ic.seen.reqmods, 1);
+  assert.deepEqual(ic.seen.sizes, [buf.length]);
+  assert.deepEqual(ic.seen.declared, [buf.length]);
+  assert.deepEqual(ic.seen.hashes, [sha(buf)]);
+  assert.deepEqual(leftovers(s), []);
+});
+
+test('blocked, scan error fail-closed and fail-open verdicts for a resumed upload', async () => {
+  const s = await start();
+  const buf = crypto.randomBytes(1 * MB);
+  const run = async (name) => {
+    const id = newId();
+    await dropAfter(s, name, id, buf, 1, 0, 300000);
+    const h = await held(s, name, id, buf.length, 1);
+    return putRaw(s, name, id, buf.subarray(h), 1, { offset: h });
+  };
+  const a = await fakeIcap(BLOCK);
+  await scanner(s, a.port);
+  let r = await run('bad.bin');
+  assert.equal(r.status, 422);
+  assert.equal(r.json.error, 'blocked');
+  assert.equal(r.json.threat, 'EICAR-Test');
+  assert.deepEqual(leftovers(s), []);
+  assert.ok(!fs.existsSync(path.join(s.root, 'bad.bin')));
+  assert.equal(s.lines().filter((e) => e.action === 'upload_blocked').length, 1);
+
+  const b = await fakeIcap(FAULT);
+  await scanner(s, b.port, { failClosed: true });
+  r = await run('err.bin');
+  assert.equal(r.status, 502);
+  assert.deepEqual(leftovers(s), []);
+  assert.ok(!fs.existsSync(path.join(s.root, 'err.bin')));
+
+  await scanner(s, b.port, { failClosed: false });
+  r = await run('open.bin');
+  assert.equal(r.status, 200);
+  assert.equal(r.json.scan, 'skipped');
+  assert.ok(fs.existsSync(path.join(s.root, 'open.bin')));
+  assert.deepEqual(leftovers(s), []);
+  const errs = s.lines().filter((e) => e.action === 'upload_scan_error');
+  assert.deepEqual(errs.map((e) => e.result), ['rejected', 'accepted']);
+});
+
+test('a client that drops during the scan gets the stored result, and nothing is scanned twice', async () => {
+  const s = await start();
+  const ic = await recordingIcap(700);
+  await scanner(s, ic.port);
+  const buf = crypto.randomBytes(1 * MB), id = newId(), lm = 21;
+  const req = await dropAfter(s, 'slow.bin', id, buf, lm, 0, buf.length, { keepOpen: true });
+  await sleep(250);                       // all bytes are in; the scan is running
+  req.destroy();
+  // the file is complete, so HEAD says so
+  assert.equal(await held(s, 'slow.bin', id, buf.length, lm), buf.length);
+  // an empty PUT at offset=size while the scan still runs waits for it
+  let r = await putRaw(s, 'slow.bin', id, Buffer.alloc(0), lm, { offset: buf.length });
+  assert.equal(r.status, 200, r.text);
+  assert.equal(r.json.size, buf.length);
+  // and once more afterwards: the same answer, no second scan
+  r = await putRaw(s, 'slow.bin', id, Buffer.alloc(0), lm, { offset: buf.length });
+  assert.equal(r.status, 200);
+  assert.equal(r.json.scan, 'clean');
+  assert.equal(ic.seen.reqmods, 1);
+  assert.equal(sha(fs.readFileSync(path.join(s.root, 'slow.bin'))), sha(buf));
+  assert.equal(s.lines().filter((e) => e.action === 'upload').length, 1);
+  assert.deepEqual(leftovers(s), []);
+});
+
+test('mode keep, replace and none are decided when the upload finishes', async () => {
+  const s = await start();
+  const buf = crypto.randomBytes(1 * MB);
+  const first = async (name, mode) => {
+    const id = newId();
+    await dropAfter(s, name, id, buf, 1, 0, 300000, { mode });
+    return { id, h: await held(s, name, id, buf.length, 1) };
+  };
+  // keep: the name appears while the upload runs
+  let u = await first('k.txt', 'keep');
+  fs.writeFileSync(path.join(s.root, 'k.txt'), 'original');
+  let r = await putRaw(s, 'k.txt', u.id, buf.subarray(u.h), 1, { offset: u.h, mode: 'replace' });   // a mode on the resume is ignored
+  assert.equal(r.status, 200, r.text);
+  assert.equal(r.json.name, 'k (2).txt');
+  assert.equal(fs.readFileSync(path.join(s.root, 'k.txt'), 'utf8'), 'original');
+  assert.equal(sha(fs.readFileSync(path.join(s.root, 'k (2).txt'))), sha(buf));
+  // replace
+  fs.writeFileSync(path.join(s.root, 'r.txt'), 'old');
+  u = await first('r.txt', 'replace');
+  r = await putRaw(s, 'r.txt', u.id, buf.subarray(u.h), 1, { offset: u.h });
+  assert.equal(r.status, 200, r.text);
+  assert.equal(sha(fs.readFileSync(path.join(s.root, 'r.txt'))), sha(buf));
+  const up = s.lines().filter((e) => e.action === 'upload' && e.path === '/r.txt' && e.result === 'off');
+  assert.equal(up.length, 1);
+  assert.equal(up[0].replaced, true);
+  // none, onto a file that already exists: refused up front
+  fs.writeFileSync(path.join(s.root, 'n.txt'), 'mine');
+  r = await raw(s, 'PUT', `/api/upload/n.txt${query(newId(), buf.length, 1)}`, { body: buf });
+  assert.equal(r.status, 409);
+  assert.deepEqual(r.json, { error: 'exists', name: 'n.txt' });
+  assert.deepEqual(leftovers(s), []);
+  // none, and the file appears while the upload runs: refused, not overwritten
+  fs.rmSync(path.join(s.root, 'n.txt'));
+  u = await first('n.txt', null);
+  fs.writeFileSync(path.join(s.root, 'n.txt'), 'mine');
+  r = await putRaw(s, 'n.txt', u.id, buf.subarray(u.h), 1, { offset: u.h });
+  assert.equal(r.status, 409);
+  assert.deepEqual(r.json, { error: 'exists', name: 'n.txt' });
+  assert.equal(fs.readFileSync(path.join(s.root, 'n.txt'), 'utf8'), 'mine');
+  assert.deepEqual(leftovers(s), []);
+});
+
+test('the same id takes over from a request that is still open', async () => {
+  const s = await start();
+  const buf = crypto.randomBytes(3 * MB), id = newId(), lm = 31;
+  const old = await dropAfter(s, 'take.bin', id, buf, lm, 0, 1 * MB, { keepOpen: true });   // half-open: the socket stays up
+  let oldClosed = false;
+  old.on('close', () => { oldClosed = true; });
+  const h = await held(s, 'take.bin', id, buf.length, lm);
+  assert.ok(h > 0);
+  const r = await putRaw(s, 'take.bin', id, buf.subarray(h), lm, { offset: h });
+  assert.equal(r.status, 200, r.text);
+  assert.ok(oldClosed, 'the old connection was cut');
+  assert.equal(sha(fs.readFileSync(path.join(s.root, 'take.bin'))), sha(buf));
+  assert.deepEqual(leftovers(s), []);
+});
+
+test('an unknown or forgotten upload is 404, and a registry entry without its file is dropped', async () => {
+  const s = await start();
+  const buf = crypto.randomBytes(500000), id = newId();
+  // nonzero offset with nothing registered
+  let r = await putRaw(s, 'u.bin', id, buf.subarray(100), 1, { offset: 100 });
+  assert.equal(r.status, 404);
+  assert.deepEqual(r.json, { error: 'unknown upload' });
+  // register one, delete its .part behind the server's back, then try to resume
+  await dropAfter(s, 'u.bin', id, buf, 1, 0, 200000);
+  const h = await held(s, 'u.bin', id, buf.length, 1);
+  fs.rmSync(partFile(s, 'u.bin', id));
+  r = await putRaw(s, 'u.bin', id, buf.subarray(h), 1, { offset: h });
+  assert.equal(r.status, 404);
+  assert.deepEqual(r.json, { error: 'unknown upload' });
+  assert.deepEqual(leftovers(s), [], 'the sidecar went with it');
+  assert.equal((await head(s, 'u.bin', id, buf.length, 1)).status, 404);
+});
+
+test('too many unfinished uploads is 429, and a free slot reopens', async () => {
+  const s = await start({ PARTIAL_UPLOADS_MAX: '2' });
+  const buf = crypto.randomBytes(400000);
+  const ids = [newId(), newId(), newId()];
+  for (const id of ids.slice(0, 2)) { await dropAfter(s, 'm.bin', id, buf, 1, 0, 100000); await held(s, 'm.bin', id, buf.length, 1); }
+  const r = await raw(s, 'PUT', `/api/upload/m2.bin${query(ids[2], buf.length, 1)}`, { body: buf });
+  assert.equal(r.status, 429);
+  assert.deepEqual(r.json, { error: 'too many unfinished uploads on this server; try again later' });
+  assert.ok(!fs.existsSync(path.join(s.root, 'm2.bin')));
+  // finishing one frees a slot
+  const h = await held(s, 'm.bin', ids[0], buf.length, 1);
+  assert.equal((await putRaw(s, 'm.bin', ids[0], buf.subarray(h), 1, { offset: h })).status, 200);
+  assert.equal((await raw(s, 'PUT', `/api/upload/m2.bin${query(ids[2], buf.length, 1)}`, { body: buf })).status, 200);
+});
+
+test('a file name that looks like a partial, or is too long to carry one, is refused', async () => {
+  const s = await start();
+  for (const name of ['x.part', 'x.part.json', 'x.part.json.tmp']) {
+    const r = await s.put('/' + name, 'data');                       // no id
+    assert.equal(r.status, 400, name);
+    assert.deepEqual(await r.json(), { error: 'bad filename' });
+  }
+  const r2 = await raw(s, 'PUT', `/api/upload/x.part${query(newId(), 1, 1)}`, { body: Buffer.from('x') });
+  assert.equal(r2.status, 400);
+  const long = 'é'.repeat(105) + '.txt';   // 214 bytes: within the 200-character limit, too long to carry a suffix
+  const r3 = await s.put('/' + long, 'data');
+  assert.equal(r3.status, 400);
+  assert.deepEqual(await r3.json(), { error: 'file name too long' });
+  assert.deepEqual(fs.readdirSync(s.root), []);
+  // an ordinary upload without an id is unchanged
+  assert.equal((await s.put('/ok.txt', 'hello')).status, 200);
+  assert.equal(fs.readFileSync(path.join(s.root, 'ok.txt'), 'utf8'), 'hello');
+});
