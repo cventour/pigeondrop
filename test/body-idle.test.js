@@ -72,7 +72,8 @@ test('a slow but moving body is not cut', async () => {
   sock.on('data', (d) => { got += d; });
   sock.write(`POST /api/delete HTTP/1.1\r\nHost: x\r\nUser-Agent: ${UA}\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\n\r\n`);
   for (const ch of body) { sock.write(ch); await new Promise((r) => setTimeout(r, 200)); }
-  await new Promise((r) => setTimeout(r, 300));
+  const deadline = Date.now() + 3000;
+  while (!/^HTTP\/1\.1 \d{3}/.test(got) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
   sock.destroy();
   assert.match(got, /^HTTP\/1\.1 \d{3}/, 'got an answer');
 });
@@ -88,8 +89,10 @@ test('delete, rename, mkdir, zip and settings save still work', async () => {
   r = await s.post('/api/delete', { target: '/b.txt' });
   assert.equal(r.status, 200); assert.ok(!fs.existsSync(path.join(s.root, 'b.txt')));
   r = await s.call('/api/zip', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({ paths: JSON.stringify(['/c.txt']) }).toString() });
-  assert.ok(r.status < 500, 'zip status ' + r.status);
+    body: new URLSearchParams({ path: '/c.txt' }).toString() });
+  assert.equal(r.status, 200);
+  assert.match(r.headers.get('content-type'), /zip/);
+  assert.equal(Buffer.from(await r.arrayBuffer()).subarray(0, 2).toString(), 'PK');
   const cur = await (await s.call('/api/settings')).json();
   r = await s.post('/api/settings', cur, 'PUT');
   assert.equal(r.status, 200);
@@ -110,4 +113,26 @@ test('after a normal request the keep-alive timer still closes an idle socket', 
   const at = await within(closed, 5000);
   assert.notEqual(at, 'open', 'idle socket left open');
   assert.ok(at - t0 < 3000);
+});
+
+test('a slow answer after the body has been read is not cut', async () => {
+  const s = await start({ BODY_IDLE_MS: '500' });
+  // Fake ICAP server that takes 1500 ms (three idle limits) to answer OPTIONS.
+  const icap = net.createServer((sock) => {
+    sock.on('error', () => {});
+    let buf = '';
+    sock.on('data', (c) => {
+      buf += c.toString('latin1');
+      if (buf.includes('\r\n\r\n')) setTimeout(() => sock.end('ICAP/1.0 500 Server Error\r\n\r\n'), 1500);
+    });
+  });
+  await new Promise((res) => icap.listen(0, '127.0.0.1', res));
+  try {
+    const t0 = Date.now();
+    const r = await s.post('/api/settings/icap-test', { host: '127.0.0.1', port: icap.address().port });
+    assert.equal(r.status, 200);
+    const j = await r.json();
+    assert.equal(j.ok, false);
+    assert.ok(Date.now() - t0 >= 1400, 'the answer really was slow');
+  } finally { icap.close(); }
 });
