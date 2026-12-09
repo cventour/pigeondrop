@@ -20,6 +20,7 @@ import { once } from 'node:events';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { settingsDiff } from './settings-diff.js';
+import { parseUploadQuery, partName, sidecarName, isPartialName, nameTooLong, writeSidecar } from './resume.js';
 
 // Resolved, because safe() compares against this string: a relative
 // REPO_ROOT would never match an absolute resolved path, and every
@@ -43,6 +44,11 @@ const SETTINGS_FILE = path.resolve(process.env.SETTINGS_FILE
 // Branding is configuration, not code: one binary, any deployment.
 const TITLE = process.env.REPO_TITLE || 'Pigeondrop';
 const SUBTITLE = process.env.REPO_SUBTITLE || 'Drop files in. Take files out.';
+
+// Unfinished resumable uploads: how many the server will hold at once, and how
+// long one may sit untouched before it is cleaned up.
+const PARTIAL_MAX = Number(process.env.PARTIAL_UPLOADS_MAX) || 16;
+const PARTIAL_TTL_MS = (Number(process.env.PARTIAL_TTL_HOURS) || 24) * 3600e3;
 
 // --- path safety -----------------------------------------------------------
 // Everything the client sends is untrusted. Resolve it and confirm the result
@@ -520,11 +526,319 @@ function freeName(dir, name) {
   return `${base} (${Date.now()})${ext}`;
 }
 
-async function upload(req, res, rel, mode) {
+// --- resumable uploads -----------------------------------------------------
+// An upload with an id is written to <name>.<id>.part beside its target, with
+// a small JSON sidecar describing it. A dropped connection leaves both in
+// place; the client asks (HEAD) how much arrived and sends the rest from there.
+// The scan and the rename happen once, on the whole file, when the last byte
+// is in. The id is a bearer secret: it never goes in the log or an error body.
+const partials = new Map();      // id -> { id, dir, name, part, json, meta, ready }
+const active = new Map();        // id -> { req, closed }: the one request writing that .part
+const finishing = new Map();     // id -> Promise<{ status, body }>: the one scan-and-rename
+const results = new Map();       // id -> { path, size, lastModified, status, body, at }
+const RESULT_KEEP_MS = 10 * 60 * 1000;
+const sidecarChain = new Map();  // id -> Promise: sidecar writes for one id never overlap
+const locks = new Map();         // id -> Promise: one request at a time decides who writes
+
+function pruneResults() {
+  const cutoff = Date.now() - RESULT_KEEP_MS;
+  for (const [id, r] of results) if (r.at < cutoff) results.delete(id);
+}
+
+// writeSidecar uses a single temp name per file, so writes for an id queue up.
+// A write queued behind a removal is skipped rather than recreating the file.
+function saveMeta(e) {
+  const prev = sidecarChain.get(e.id) || Promise.resolve();
+  const next = prev.catch(() => {}).then(() => {
+    if (partials.get(e.id) === e) return writeSidecar(e.json, { ...e.meta });
+  });
+  sidecarChain.set(e.id, next);
+  next.catch(() => {}).then(() => { if (sidecarChain.get(e.id) === next) sidecarChain.delete(e.id); });
+  return next;
+}
+
+async function dropEntry(e, { part = true } = {}) {
+  partials.delete(e.id);
+  await sidecarChain.get(e.id)?.catch(() => {});
+  if (part) await fsp.rm(e.part, { force: true });
+  await fsp.rm(e.json, { force: true });
+  await fsp.rm(e.json + '.tmp', { force: true });
+}
+
+async function withLock(id, fn) {
+  const prev = locks.get(id) || Promise.resolve();
+  let release;
+  const tail = prev.then(() => new Promise((r) => { release = r; }));
+  locks.set(id, tail);
+  await prev;
+  try { return await fn(); }
+  finally { release(); if (locks.get(id) === tail) locks.delete(id); }
+}
+
+// HEAD /api/upload/<path>?id=&size=&lastModified=: how many bytes are held.
+// Every kind of mismatch is the same empty 404, so it tells a guesser nothing.
+async function uploadHead(req, res, rel, q) {
+  const end = (code, headers = {}) => { res.writeHead(code, { 'cache-control': 'no-store', ...headers }); res.end(); };
+  const full = safe(rel);
+  pruneResults();
+  const e = q.id && partials.get(q.id);
+  if (!e || !full) return end(404);
+  await e.ready.catch(() => {});
+  if (partials.get(q.id) !== e || e.meta.path !== relPath(full)
+      || e.meta.size !== q.size || e.meta.lastModified !== q.lastModified) return end(404);
+  try {
+    const held = finishing.has(e.id) ? e.meta.size : (await fsp.stat(e.part)).size;
+    end(200, { 'x-upload-offset': String(held) });
+  } catch { end(404); }
+}
+
+async function resumable(req, res, full, name, q) {
+  const { id, size, lastModified } = q;
+  const offset = q.offset ?? 0;
+  const where = relPath(full);
+  const deny = (code, body, reason) => {
+    req.resume();
+    logActivity(req, 'upload', { path: where, result: 'rejected', reason });
+    return json(res, code, body);
+  };
+  const send = (r) => { if (!res.destroyed) json(res, r.status, r.body); };
+  pruneResults();
+  try {
+    const plan = await withLock(id, async () => {
+      let entry = partials.get(id);
+      let fresh = false;
+
+      if (!entry) {
+        const done = results.get(id);
+        if (done && done.path === where && done.size === size && done.lastModified === lastModified && offset === size) {
+          return { reply: { status: done.status, body: done.body } };
+        }
+        if (q.offset) return { deny: [404, { error: 'unknown upload' }, 'unknown upload'] };
+
+        // First PUT of this id: today's checks, then reserve a place for it.
+        if (fs.existsSync(full) && q.mode !== 'replace' && q.mode !== 'keep') {
+          return { deny: [409, { error: 'exists', name }, 'exists'] };
+        }
+        const cl = req.headers['content-length'];
+        if (cl === undefined) return { deny: [411, { error: 'length required' }, 'length required'] };
+        if (!/^[0-9]{1,16}$/.test(cl) || Number(cl) !== size) return { deny: [400, { error: 'content length does not match size' }, 'bad content length'] };
+        if (partials.size >= PARTIAL_MAX) {
+          return { deny: [429, { error: 'too many unfinished uploads on this server; try again later' }, 'too many partial uploads'] };
+        }
+        const dir = path.dirname(full), now = Date.now();
+        entry = {
+          id, dir, name, part: path.join(dir, partName(name, id)), json: path.join(dir, sidecarName(name, id)),
+          meta: { v: 1, id, path: where, name, size, lastModified,
+                  mode: q.mode === 'keep' || q.mode === 'replace' ? q.mode : null,
+                  created: now, lastActivity: now, resumes: 0, state: 'open' },
+        };
+        const e = entry;
+        // Registered before anything is awaited, so the cap counts it and a
+        // second request for the same id waits for it instead of racing it.
+        partials.set(id, e);
+        e.ready = (async () => {
+          try {
+            try {
+              const st = await fsp.statfs(await nearest(dir));
+              if (Number(st.bavail) * Number(st.bsize) < size) { const err = new Error('space'); err.space = true; throw err; }
+            } catch (err) { if (err.space) throw err; }
+            await fsp.mkdir(dir, { recursive: true });
+            await (await fsp.open(e.part, 'wx')).close();
+            await writeSidecar(e.json, { ...e.meta });
+          } catch (err) {
+            partials.delete(id);
+            await fsp.rm(e.part, { force: true }).catch(() => {});
+            await fsp.rm(e.json, { force: true }).catch(() => {});
+            throw err;
+          }
+        })();
+        e.ready.catch(() => {});
+        try { await e.ready; }
+        catch (err) {
+          if (err.space) return { deny: [507, { error: 'not enough free disk space' }, 'not enough free disk space'] };
+          throw err;
+        }
+        fresh = true;
+      } else {
+        await entry.ready.catch(() => {});
+        if (partials.get(id) !== entry || entry.meta.path !== where) {
+          return { deny: [404, { error: 'unknown upload' }, 'unknown upload'] };
+        }
+        // Takeover: a new request for an id replaces the old one, whose
+        // connection may be half dead and not yet noticed.
+        const prev = active.get(id);
+        if (prev) { prev.req.destroy(); await prev.closed; }
+      }
+
+      const m = entry.meta;
+      let held = 0;
+      if (!fresh) {
+        if (finishing.has(id)) held = m.size;
+        else {
+          try { held = (await fsp.stat(entry.part)).size; }
+          catch (err) {
+            if (err.code !== 'ENOENT') throw err;
+            // The file is gone but the registry still names it: forget it.
+            await dropEntry(entry, { part: false });
+            return { deny: [404, { error: 'unknown upload' }, 'unknown upload'] };
+          }
+        }
+        if (m.size !== size || m.lastModified !== lastModified) {
+          return { deny: [409, { error: 'resume mismatch', held }, 'resume mismatch'] };
+        }
+        if (finishing.has(id)) {
+          return offset === size ? { wait: finishing.get(id) }
+            : { deny: [409, { error: 'resume mismatch', held }, 'resume mismatch'] };
+        }
+        if (offset !== held) return { deny: [409, { error: 'resume mismatch', held }, 'resume mismatch'] };
+        const cl = req.headers['content-length'];
+        if (cl === undefined) return { deny: [411, { error: 'length required' }, 'length required'] };
+        if (!/^[0-9]{1,16}$/.test(cl) || Number(cl) !== size - offset) return { deny: [400, { error: 'content length does not match size' }, 'bad content length'] };
+        m.resumes += 1;
+        m.lastActivity = Date.now();
+        await saveMeta(entry);
+      }
+
+      if (size - offset === 0) return { finish: finalise(entry, req) };
+      let resolveClosed;
+      const rec = { req, closed: new Promise((r) => { resolveClosed = r; }), resolveClosed };
+      active.set(id, rec);
+      return { receive: entry, rec };
+    });
+
+    if (plan.deny) return deny(...plan.deny);
+    if (plan.reply) { req.resume(); return send(plan.reply); }
+    if (plan.wait || plan.finish) { req.resume(); return send(await (plan.wait || plan.finish)); }
+    return await receive(req, res, plan.receive, plan.rec, offset, send);
+  } catch {
+    req.resume();
+    if (!res.headersSent) json(res, 500, { error: 'upload failed' });
+  }
+}
+
+// The deepest existing folder of a path: statfs needs one that exists.
+async function nearest(dir) {
+  for (let d = dir; ; d = path.dirname(d)) {
+    try { await fsp.access(d); return d; } catch { if (d === ROOT || d === path.dirname(d)) return ROOT; }
+  }
+}
+
+// Appends the body to the .part. It never truncates, and never writes more
+// than the file still lacks. A failed or dropped request keeps what arrived.
+async function receive(req, res, entry, rec, offset, send) {
+  const { id, meta } = entry;
+  const room = meta.size - offset;
+  let got = 0, over = false;
+  const count = new Transform({
+    transform(c, _e, cb) {
+      got += c.length;
+      if (got > room) { over = true; return cb(new Error('too many bytes')); }
+      cb(null, c);
+    },
+  });
+  const ws = fs.createWriteStream(entry.part, { flags: 'a' });
+  const wsClosed = new Promise((r) => ws.once('close', r));
+  let failed = null;
+  // The request is piped by hand, not through pipeline(): pipeline would tear
+  // the request down on an error, and with it the socket the 413 must go to.
+  req.on('close', () => { if (!req.complete) count.destroy(new Error('connection closed')); });
+  if (req.destroyed && !req.complete) count.destroy(new Error('connection closed'));
+  req.pipe(count);
+  try { await pipeline(count, ws); }
+  catch (err) { failed = err; }
+  await wsClosed;
+  req.unpipe(count);
+
+  try {
+    if (active.get(id) === rec) active.delete(id);
+    meta.lastActivity = Date.now();
+    await saveMeta(entry).catch(() => {});
+  } finally { rec.resolveClosed(); }
+
+  if (over) { req.resume(); logActivity(req, 'upload', { path: meta.path, result: 'rejected', reason: 'too much data' }); return json(res, 413, { error: 'too much data' }); }
+  if (failed) {
+    // The client is gone (or about to be): nothing to tell it, and what
+    // arrived stays for the next try.
+    if (!res.headersSent && !res.destroyed) json(res, 500, { error: 'upload failed' });
+    return;
+  }
+  send(await finalise(entry, req));
+}
+
+// Runs once per upload: scan the whole file, pick the final name, rename.
+// Callers that arrive while it runs, or after, get the same answer.
+function finalise(entry, req) {
+  const existing = finishing.get(entry.id);
+  if (existing) return existing;
+  const p = (async () => {
+    const { id, meta: m } = entry;
+    try {
+      m.state = 'finishing';
+      m.lastActivity = Date.now();
+      await saveMeta(entry);
+
+      const cfg = settings.icap;
+      let scan = 'off', note;
+      let out = null;
+      if (cfg.enabled) {
+        const r = await scanFile(entry.part, m.name, cfg);
+        if (r.verdict === 'blocked') {
+          await dropEntry(entry);
+          logActivity(req, 'upload_blocked', { path: m.path, size: m.size, reason: r.reason,
+            ...(r.threat ? { threat: r.threat } : {}) });
+          out = { status: 422, body: { error: 'blocked', reason: r.reason, threat: r.threat, name: m.name } };
+        } else if (r.verdict === 'error') {
+          logActivity(req, 'upload_scan_error', { path: m.path, size: m.size, reason: r.detail,
+            result: cfg.failClosed ? 'rejected' : 'accepted' });
+          if (cfg.failClosed) {
+            await dropEntry(entry);
+            out = { status: 502, body: { error: 'scan failed', detail: r.detail, name: m.name } };
+          } else { scan = 'skipped'; note = r.detail; }
+        } else scan = 'clean';
+      }
+
+      if (!out) {
+        // The name is settled now, not when the upload began: somebody may
+        // have created the file while it was arriving.
+        let finalName = m.name, target = path.join(entry.dir, finalName);
+        const exists = fs.existsSync(target);
+        if (exists && m.mode === null) {
+          await dropEntry(entry);
+          logActivity(req, 'upload', { path: m.path, result: 'rejected', reason: 'exists' });
+          out = { status: 409, body: { error: 'exists', name: m.name } };
+        } else {
+          if (exists && m.mode === 'keep') { finalName = freeName(entry.dir, m.name); target = path.join(entry.dir, finalName); }
+          const replaced = m.mode === 'replace' && exists;
+          await fsp.rename(entry.part, target);
+          await dropEntry(entry, { part: false });
+          const st = await fsp.stat(target);
+          if (scan !== 'skipped') logActivity(req, 'upload', { path: relPath(target), size: st.size, result: scan, ...(replaced ? { replaced: true } : {}) });
+          out = { status: 200, body: { ok: true, name: finalName, size: st.size, scan, note } };
+        }
+      }
+      results.set(id, { path: m.path, size: m.size, lastModified: m.lastModified, ...out, at: Date.now() });
+      return out;
+    } catch {
+      // Unexpected: keep the partial so a retry at offset=size runs this again.
+      return { status: 500, body: { error: 'upload failed' } };
+    }
+  })();
+  finishing.set(entry.id, p);
+  p.then(() => { if (finishing.get(entry.id) === p) finishing.delete(entry.id); });
+  return p;
+}
+
+async function upload(req, res, rel, q) {
+  const mode = q.mode;
   let full = safe(rel);
   if (!full || full === ROOT) { req.resume(); return refuse(req, res, 'upload', 400, 'bad path', { path: asked(rel) }); }
   let name = path.basename(full);
   if (!safeName(name)) { req.resume(); return refuse(req, res, 'upload', 400, 'bad filename', { path: relPath(full) }); }
+  // Names that look like our own partial files would be swept as debris, or
+  // collide with one; and a name needs room for the longest suffix we add.
+  if (isPartialName(name)) { req.resume(); return refuse(req, res, 'upload', 400, 'bad filename', { path: relPath(full) }); }
+  if (nameTooLong(name)) { req.resume(); return refuse(req, res, 'upload', 400, 'file name too long', { path: relPath(full) }); }
+  if (q.id) return resumable(req, res, full, name, q);
 
   await fsp.mkdir(path.dirname(full), { recursive: true });
 
@@ -882,9 +1196,18 @@ const server = http.createServer(async (req, res) => {
       return items ? json(res, 200, { items }) : json(res, 400, { error: 'bad path' });
     }
 
-    if (req.method === 'PUT' && p.startsWith('/api/upload/')) {
-      return await upload(req, res, p.slice('/api/upload'.length),
-                          url.searchParams.get('mode'));
+    if ((req.method === 'PUT' || req.method === 'HEAD') && p.startsWith('/api/upload/')) {
+      const q = parseUploadQuery(url.searchParams);
+      if (!q.ok) {
+        if (req.method === 'HEAD') { res.writeHead(400); return res.end(); }
+        req.resume();
+        return refuse(req, res, 'upload', 400, q.error, { path: asked(p.slice('/api/upload'.length)) });
+      }
+      if (req.method === 'HEAD') {
+        if (!q.id) { res.writeHead(404); return res.end(); }
+        return await uploadHead(req, res, p.slice('/api/upload'.length), q);
+      }
+      return await upload(req, res, p.slice('/api/upload'.length), q);
     }
 
     if (req.method === 'GET' && p.startsWith('/api/download/')) {
