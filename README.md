@@ -588,7 +588,10 @@ PUT  /api/upload/<path>?id=<id>&size=<bytes>&lastModified=<ms>&offset=<held>
 
 `HEAD` answers with `X-Upload-Offset`, the bytes held, or 404 if nothing is held.
 For a few minutes after an upload finishes it answers with the full size, so a
-client that missed the final reply can see that the file is already saved. A
+client that missed the final reply can see that the file is already saved. It
+also returns `X-Upload-State`: `open`, `scanning` or `saved`. `saved` covers a
+stored blocked or failed result too, which a result request (an empty `PUT` at
+`offset` = `size`) returns as stored. A
 `HEAD` with a bad query is 400. The first `PUT` needs a `Content-Length` equal
 to `size` (411 without one). The second `PUT` sends only the bytes from
 `offset`, with a matching `Content-Length`. Without an `id`, a stray `size`,
