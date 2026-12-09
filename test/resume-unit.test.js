@@ -5,6 +5,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import vm from 'node:vm';
+import crypto from 'node:crypto';
 import {
   parseUploadQuery, partName, sidecarName, isPartialName, nameTooLong,
   validateSidecar, readSidecar, writeSidecar, scanPartials, sweepPartials,
@@ -283,4 +285,64 @@ test('scanPartials leaves upper-case .PART files alone: only lower-case new-styl
   assert.equal(fs.readFileSync(path.join(root, 'x.PART'), 'utf8'), 'user data');
   assert.equal(fs.existsSync(path.join(root, 'y.Part.JSON')), true);
   fs.rmSync(root, { recursive: true });
+});
+
+// --- the browser-side helpers, loaded the way the pager is -------------------
+const rc = {};
+vm.runInNewContext(fs.readFileSync(path.join(import.meta.dirname, '..', 'public', 'resume-client.js'), 'utf8')
+  + ';this.newUploadId = newUploadId; this.backoffDelay = backoffDelay; this.RETRY_GIVE_UP_MS = RETRY_GIVE_UP_MS;'
+  + 'this.classifyFailure = classifyFailure; this.onMismatch = onMismatch; this.resumedText = resumedText;', rc);
+
+test('newUploadId: 32 lowercase hex from 16 bytes of the given source', () => {
+  let asked = 0;
+  const id = rc.newUploadId((a) => { asked = a.length; for (let i = 0; i < a.length; i++) a[i] = i * 17; return a; });
+  assert.equal(asked, 16);
+  assert.equal(id, '00112233445566778899aabbccddeeff');
+  const real = rc.newUploadId((a) => crypto.getRandomValues(a));
+  assert.match(real, /^[0-9a-f]{32}$/);
+  assert.notEqual(real, rc.newUploadId((a) => crypto.getRandomValues(a)));
+});
+
+test('backoffDelay: 2, 4, 8, 16, 32 s then 60 s, plus up to 10% jitter', () => {
+  const base = [2000, 4000, 8000, 16000, 32000, 60000, 60000, 60000];
+  base.forEach((b, n) => {
+    assert.equal(rc.backoffDelay(n, () => 0), b);
+    const hi = rc.backoffDelay(n, () => 0.999999);
+    assert.ok(hi >= b && hi < b * 1.1, `attempt ${n}: ${hi}`);
+  });
+  assert.equal(rc.RETRY_GIVE_UP_MS, 30 * 60 * 1000);
+});
+
+test('classifyFailure: the table', () => {
+  const c = (o) => rc.classifyFailure(o);
+  assert.equal(c({ networkError: true }), 'retry');
+  assert.equal(c({ stalled: true }), 'retry');
+  assert.equal(c({ status: 500 }), 'retry');
+  assert.equal(c({ status: 503, error: 'busy' }), 'retry');
+  assert.equal(c({ status: 507, error: 'not enough free disk space' }), 'retry');
+  assert.equal(c({ status: 502, error: 'scan failed' }), 'verdict');
+  assert.equal(c({ status: 502 }), 'retry');
+  assert.equal(c({ status: 422 }), 'verdict');
+  assert.equal(c({ status: 429 }), 'fatal');
+  assert.equal(c({ status: 409, error: 'exists' }), 'fatal');
+  assert.equal(c({ status: 409, error: 'resume mismatch' }), 'mismatch');
+  assert.equal(c({ status: 404, error: 'unknown upload' }), 'unknown');
+  assert.equal(c({ status: 404 }), 'fatal');
+  for (const s of [400, 411, 413]) assert.equal(c({ status: s }), 'fatal');
+});
+
+test('onMismatch: continue once when the server holds a different amount', () => {
+  const m = (o) => rc.onMismatch(o);
+  assert.equal(m({ heldBefore: 10, headStatus: 200, headHeld: 20, alreadyRetried: false }), 'continue');
+  assert.equal(m({ heldBefore: 10, headStatus: 200, headHeld: 10, alreadyRetried: false }), 'restart');
+  assert.equal(m({ heldBefore: 10, headStatus: 200, headHeld: 20, alreadyRetried: true }), 'restart');
+  assert.equal(m({ heldBefore: 10, headStatus: 404, headHeld: null, alreadyRetried: false }), 'restart');
+});
+
+test('resumedText', () => {
+  assert.equal(rc.resumedText(0), '');
+  assert.equal(rc.resumedText(1), 'resumed once');
+  assert.equal(rc.resumedText(2), 'resumed twice');
+  assert.equal(rc.resumedText(3), 'resumed 3 times');
+  assert.equal(rc.resumedText(12), 'resumed 12 times');
 });
