@@ -1222,3 +1222,42 @@ test('after a drained 507 an idle keep-alive socket is still closed by the serve
   assert.ok(t.closedAt > 0, 'the idle socket was closed by the server');
   assert.ok(t.closedAt - t.endedAt < 3500, `closed ${t.closedAt - t.endedAt} ms after the body ended`);
 });
+
+// --- review fix round 1 ----------------------------------------------------------
+test('a long partial-shaped name that gets cut at 300 characters still logs no id', async () => {
+  const s = await start();
+  const id = newId(), id2 = newId(), id3 = newId();
+  const long = (i) => 'x'.repeat(262) + '.' + i + '.part';      // 300 characters cut the suffix
+  fs.writeFileSync(path.join(s.root, 'plain.txt'), 'x');
+  const post = (p, body) => s.call(p, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  await post('/api/delete', { target: '/' + long(id) });
+  await post('/api/rename', { target: '/' + long(id), name: 'z.txt' });
+  await post('/api/rename', { target: '/plain.txt', name: long(id2) });
+  await post('/api/mkdir', { dir: '/', name: long(id3) });
+  const log = fs.readFileSync(s.logFile, 'utf8');
+  assert.ok(s.lines().filter((l) => l.result === 'rejected').length >= 3);
+  for (const x of [id, id2, id3]) assert.ok(!log.includes(x), 'id in the log');
+});
+
+test('a fail-open skipped verdict is not reused: a retry under failClosed is refused', async () => {
+  const s = await start();
+  const ic = await fakeIcap(FAULT);
+  await scanner(s, ic.port, { failClosed: false });
+  fs.mkdirSync(path.join(s.root, 'sk.bin'));
+  const buf = crypto.randomBytes(100000), id = newId(), lm = 31;
+  assert.equal((await putRaw(s, 'sk.bin', id, buf, lm, { mode: 'replace' })).status, 500);
+  await scanner(s, ic.port, { failClosed: true });
+  fs.rmdirSync(path.join(s.root, 'sk.bin'));
+  const r = await putRaw(s, 'sk.bin', id, Buffer.alloc(0), lm, { offset: buf.length, mode: 'replace' });
+  assert.equal(r.status, 502, r.text);
+  assert.ok(!fs.existsSync(path.join(s.root, 'sk.bin')), 'nothing published');
+});
+
+test('a partial-shaped directory in the path never puts an id in a denied upload line', async () => {
+  const s = await start();
+  const id = newId(), other = newId();
+  const r = await putRaw(s, `d.${id}.part/x.bin`, other, Buffer.alloc(10), 5, { offset: 5 });
+  assert.ok(r.status >= 400);
+  const log = fs.readFileSync(s.logFile, 'utf8');
+  assert.ok(!log.includes(id) && !log.includes(other), log);
+});

@@ -305,7 +305,8 @@ function refuse(req, res, action, code, error, fields = {}, reason = error) {
   logActivity(req, action, { ...safeFields, result: 'rejected', reason });
   return json(res, code, { error });
 }
-const asked = (v) => typeof v === 'string' ? v.slice(0, 300) : undefined;
+// Redacted before it is cut, so the cut can never leave an id without its suffix.
+const asked = (v) => typeof v === 'string' ? redactId(v).slice(0, 300) : undefined;
 
 // --- ICAP ------------------------------------------------------------------
 // A minimal RFC 3507 client: one REQMOD per file, the file sent as the body of
@@ -655,7 +656,7 @@ async function resumable(req, res, full, name, q) {
   const where = relPath(full);
   const deny = (code, body, reason) => {
     req.resume();
-    logActivity(req, 'upload', { path: where, result: 'rejected', reason });
+    logActivity(req, 'upload', { path: redactId(where), result: 'rejected', reason });
     return json(res, code, body);
   };
   const send = (r) => { if (!res.destroyed) json(res, r.status, r.body); };
@@ -846,7 +847,9 @@ function drain(req, res) {
   // If the answer already went out, the socket is idle between requests:
   // give it back Node's keep-alive timer rather than no timer at all.
   req.once('end', () => {
-    if (res.writableFinished && !res.destroyed) req.socket?.setTimeout(server.keepAliveTimeout);
+    // Not if the socket already serves a newer (pipelined) request.
+    const cur = req.socket?._httpMessage;
+    if (res.writableFinished && !res.destroyed && (!cur || cur === res)) req.socket?.setTimeout(server.keepAliveTimeout);
     else req.setTimeout(0);
   });
 }
@@ -875,6 +878,7 @@ function watchIdle(req) {
 // than the file still lacks. A failed or dropped request keeps what arrived.
 async function receive(req, res, entry, rec, offset, send) {
   const { id, meta } = entry;
+  entry.verdict = null;              // the bytes are about to change: no old verdict applies
   const room = meta.size - offset;
   let got = 0, over = false;
   const count = new Transform({
@@ -967,7 +971,7 @@ function finalise(entry, req) {
         // A clean (or skipped) verdict from an earlier try is reused while the
         // part is byte-for-byte the file it was given for: same size and mtime.
         const v = entry.verdict;
-        if (v && v.size === before.size && v.mtimeMs === before.mtimeMs) { scan = v.scan; note = v.note; }
+        if (v && v.scan === 'clean' && v.size === before.size && v.mtimeMs === before.mtimeMs) { scan = 'clean'; }
         else {
           entry.verdict = null;
           const r = await scanFile(entry.part, m.name, cfg);
@@ -992,7 +996,9 @@ function finalise(entry, req) {
               return { status: 404, body: { error: 'unknown upload' } };
             }
             if (after.size !== m.size) return await mismatch(after.size);
-            if (after.mtimeMs === before.mtimeMs) entry.verdict = { size: after.size, mtimeMs: after.mtimeMs, scan, note };
+            // Only a clean verdict is kept: a skipped one means no scan happened,
+            // and a retry must ask the scanner again under the current settings.
+            if (scan === 'clean' && after.mtimeMs === before.mtimeMs) entry.verdict = { size: after.size, mtimeMs: after.mtimeMs, scan: 'clean' };
           }
         }
       }
