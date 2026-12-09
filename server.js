@@ -565,7 +565,10 @@ const partials = new Map();      // id -> { id, dir, name, part, json, meta, rea
 const active = new Map();        // id -> { req, closed }: the one request writing that .part
 const finishing = new Map();     // id -> Promise<{ status, body }>: the one scan-and-rename
 const results = new Map();       // id -> { path, size, lastModified, status, body, at }
-const RESULT_KEEP_MS = 10 * 60 * 1000;
+// Tests only, read once at startup: PIGEONDROP_TEST_RESULT_KEEP_MS=<ms> shortens the
+// window; inert unless a well-formed positive integer.
+const RESULT_KEEP_MS = /^[1-9]\d{0,9}$/.test(process.env.PIGEONDROP_TEST_RESULT_KEEP_MS || '')
+  ? Number(process.env.PIGEONDROP_TEST_RESULT_KEEP_MS) : 10 * 60 * 1000;
 const sidecarChain = new Map();  // id -> Promise: sidecar writes for one id never overlap
 const locks = new Map();         // id -> Promise: one request at a time decides who writes
 
@@ -656,8 +659,9 @@ async function uploadHead(req, res, rel, q) {
   pruneResults();
   const e = q.id && partials.get(q.id);
   const state = (v) => ({ 'x-upload-state': v });
-  if (!e && q.id && full) {
+  if (q.id && full) {
     // Finished already: say so, so a lost answer is not followed by a second copy.
+    // A stored result wins over a partial that is still being cleaned up.
     const done = results.get(q.id);
     if (done && done.path === relPath(full) && done.size === q.size && done.lastModified === q.lastModified) {
       return end(200, { 'x-upload-offset': String(done.size), ...state('saved') });
@@ -691,11 +695,17 @@ async function resumable(req, res, full, name, q) {
       let entry = partials.get(id);
       let fresh = false;
 
+      // A finished upload (same id, path, size and lastModified, inside the
+      // result window) gets its stored result: for the result request
+      // (offset = size) and for a repeat from the start. Nothing is rescanned
+      // or written, and a repeat's body is not read in full.
+      const done = results.get(id);
+      if (done && done.path === where && done.size === size && done.lastModified === lastModified) {
+        if (offset === size) return { reply: { status: done.status, body: done.body } };
+        if (offset === 0) return { repeat: { status: done.status, body: done.body } };
+      }
+
       if (!entry) {
-        const done = results.get(id);
-        if (done && done.path === where && done.size === size && done.lastModified === lastModified && offset === size) {
-          return { reply: { status: done.status, body: done.body } };
-        }
         if (q.offset) return { deny: [404, { error: 'unknown upload' }, 'unknown upload'] };
 
         // First PUT of this id: today's checks, then reserve a place for it.
@@ -810,6 +820,10 @@ async function resumable(req, res, full, name, q) {
 
     if (plan.deny) return deny(...plan.deny);
     if (plan.reply) { req.resume(); return send(plan.reply); }
+    if (plan.repeat) {
+      logActivity(req, 'upload', { path: redactId(where), result: 'rejected', reason: 'repeat of a finished upload' });
+      return replyAndClose(req, res, plan.repeat.status, plan.repeat.body);
+    }
     if (plan.wait || plan.finish) { req.resume(); return send(await (plan.wait || plan.finish)); }
     return await receive(req, res, plan.receive, plan.rec, offset, send);
   } catch {
