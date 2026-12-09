@@ -50,7 +50,7 @@ const SUBTITLE = process.env.REPO_SUBTITLE || 'Drop files in. Take files out.';
 const PARTIAL_MAX = Number(process.env.PARTIAL_UPLOADS_MAX) || 16;
 // A partial must have been idle this long before a new upload may evict it at
 // the cap: longer than the client's 60 s backoff plus its 30 s stall.
-// PARTIAL_EVICT_IDLE_MS exists only so the tests need not wait 5 minutes.
+// PARTIAL_EVICT_IDLE_MS is a tests-only setting, so the tests need not wait 5 minutes.
 const PARTIAL_EVICT_IDLE_MS = Number(process.env.PARTIAL_EVICT_IDLE_MS) || 5 * 60e3;
 const PARTIAL_TTL_MS = (Number(process.env.PARTIAL_TTL_HOURS) || 24) * 3600e3;
 
@@ -81,7 +81,7 @@ const json = (res, code, body) => {
   res.end(s);
 };
 
-// BODY_IDLE_MS is only here for the tests (a short idle limit); anything else
+// BODY_IDLE_MS is a tests-only setting (a short idle limit); anything else
 // than a positive number leaves the default.
 const BODY_IDLE_MS = Number(process.env.BODY_IDLE_MS) > 0 ? Number(process.env.BODY_IDLE_MS) : 30000;
 
@@ -815,8 +815,8 @@ async function nearest(dir) {
 
 // An upload request that sends no body bytes for this long is cut; what arrived
 // is kept, as with any dropped connection. There is no limit on the total time
-// of a request, so a slow link can send a large file. UPLOAD_IDLE_MS exists
-// only so the tests need not wait two minutes.
+// of a request, so a slow link can send a large file. UPLOAD_IDLE_MS is a
+// tests-only setting, so the tests need not wait two minutes.
 const UPLOAD_IDLE_MS = Number(process.env.UPLOAD_IDLE_MS) || 120e3;
 
 // Tests only, read once at startup: PIGEONDROP_TEST_FREE_BYTES=<n> replaces the
@@ -830,7 +830,7 @@ const TEST_FREE_BYTES = /^\d{1,15}$/.test(process.env.PIGEONDROP_TEST_FREE_BYTES
 const diskFull = (err) => !!err && (err.code === 'ENOSPC' || err.code === 'EDQUOT');
 const DISK_FULL = { error: 'not enough free disk space' };
 
-// TEST ONLY, read once at startup: make every upload write fail after N bytes
+// Tests only, read once at startup: make every upload write fail after N bytes
 // of a request, so the tests need no real full or broken disk.
 //   PIGEONDROP_TEST_ENOSPC_AFTER=<bytes>        fails with ENOSPC
 //   PIGEONDROP_TEST_WRITE_ERROR=<CODE>:<bytes>  fails with that error code
@@ -1540,8 +1540,8 @@ try {
   console.log('could not scan for unfinished uploads; starting with none');
 }
 
-// Expired partials are removed every 15 minutes. PARTIAL_SWEEP_MS exists only
-// so the tests need not wait that long. unref(): the timer never keeps the
+// Expired partials are removed every 15 minutes. PARTIAL_SWEEP_MS is a
+// tests-only setting, so the tests need not wait that long. unref(): the timer never keeps the
 // process alive, so SIGTERM/SIGINT draining is unaffected.
 const SWEEP_MS = Number(process.env.PARTIAL_SWEEP_MS) || 15 * 60e3;
 setInterval(() => {
@@ -1564,7 +1564,7 @@ setInterval(() => {
 // starts, however well it is going. Uploads are bounded by going idle instead
 // (watchIdle); slow or missing headers are still cut by headersTimeout.
 server.requestTimeout = 0;
-// KEEP_ALIVE_MS exists only for the tests, to see an idle socket closed quickly.
+// KEEP_ALIVE_MS is a tests-only setting, to see an idle socket closed quickly.
 if (Number(process.env.KEEP_ALIVE_MS) > 0) server.keepAliveTimeout = Number(process.env.KEEP_ALIVE_MS);
 server.listen(PORT, HOST, () => {
   console.log(`${TITLE} — serving ${ROOT} on http://${HOST}:${PORT}`);
