@@ -791,7 +791,7 @@ const activityDlg = $('activity');
 const logPath = (e) => e.paths ? e.paths.join(', ') : (e.to ? `${e.path} -> ${e.to}` : (e.path || ''));
 const logDetail = (e) => e.changes
   ? e.changes.map((c) => c.changed ? `${c.field} changed` : `${c.field}: ${c.from} -> ${c.to}`).join('; ')
-  : [e.result, e.reason, e.threat && `threat ${e.threat}`].filter(Boolean).join(': ');
+  : [e.result, e.reason, e.threat && `threat ${e.threat}`, e.resumed > 0 && `resumed ${e.resumed}\u00d7`].filter(Boolean).join(': ');
 const shortUa = (ua) => ua.length > 40 ? ua.slice(0, 40) + '\u2026' : ua;
 
 function cell(tr, text, cls, title) {

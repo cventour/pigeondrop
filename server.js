@@ -786,6 +786,7 @@ function finalise(entry, req) {
       const cfg = settings.icap;
       let scan = 'off', note;
       let out = null;
+      const resumed = m.resumes > 0 ? { resumed: m.resumes } : {};
       // The answer is stored before the entry is dropped, so at every await
       // either the entry, the running finalise or the stored result can be found.
       let cleanup = null;
@@ -794,11 +795,11 @@ function finalise(entry, req) {
         if (r.verdict === 'blocked') {
           cleanup = () => dropEntry(entry);
           logActivity(req, 'upload_blocked', { path: m.path, size: m.size, reason: r.reason,
-            ...(r.threat ? { threat: r.threat } : {}) });
+            ...(r.threat ? { threat: r.threat } : {}), ...resumed });
           out = { status: 422, body: { error: 'blocked', reason: r.reason, threat: r.threat, name: m.name } };
         } else if (r.verdict === 'error') {
           logActivity(req, 'upload_scan_error', { path: m.path, size: m.size, reason: r.detail,
-            result: cfg.failClosed ? 'rejected' : 'accepted' });
+            result: cfg.failClosed ? 'rejected' : 'accepted', ...resumed });
           if (cfg.failClosed) {
             cleanup = () => dropEntry(entry);
             out = { status: 502, body: { error: 'scan failed', detail: r.detail, name: m.name } };
@@ -835,7 +836,7 @@ function finalise(entry, req) {
           await fsp.rename(entry.part, target);
           cleanup = () => dropEntry(entry, { part: false });
           const st = await fsp.stat(target);
-          if (scan !== 'skipped') logActivity(req, 'upload', { path: relPath(target), size: st.size, result: scan, ...(replaced ? { replaced: true } : {}) });
+          if (scan !== 'skipped') logActivity(req, 'upload', { path: relPath(target), size: st.size, result: scan, ...(replaced ? { replaced: true } : {}), ...resumed });
           out = { status: 200, body: { ok: true, name: finalName, size: st.size, scan, note } };
         }
       }

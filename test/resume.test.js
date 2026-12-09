@@ -757,3 +757,73 @@ test('a sweep that races a resume never loses the start of the file', async () =
   }
   assert.equal(bad, 0);
 });
+
+test('a resumed upload logs one final line with the number of resumes, and a plain one logs none', async () => {
+  const s = await start();
+  const buf = crypto.randomBytes(3 * MB), id = newId(), lm = 77;
+  await dropAfter(s, 'two.bin', id, buf, lm, 0, 1 * MB);
+  const h1 = await held(s, 'two.bin', id, buf.length, lm);
+  assert.ok(h1 > 0 && h1 < buf.length);
+  await dropAfter(s, 'two.bin', id, buf, lm, h1, 1 * MB);
+  const h2 = await held(s, 'two.bin', id, buf.length, lm);
+  assert.ok(h2 > h1 && h2 < buf.length);
+  // a refused resume (wrong offset) must not count
+  assert.equal((await putRaw(s, 'two.bin', id, buf.subarray(h2 - 10), lm, { offset: h2 - 10 })).status, 409);
+  let r = await putRaw(s, 'two.bin', id, buf.subarray(h2), lm, { offset: h2 });
+  assert.equal(r.status, 200, r.text);
+  // asking for the stored result again is not a resume and logs nothing
+  r = await putRaw(s, 'two.bin', id, Buffer.alloc(0), lm, { offset: buf.length });
+  assert.equal(r.status, 200);
+  const ups = s.lines().filter((e) => e.action === 'upload' && e.result !== 'rejected');
+  assert.equal(ups.length, 1);
+  assert.equal(ups[0].resumed, 2);
+  assert.equal(ups[0].path, '/two.bin');
+
+  // one PUT with an id: no field at all; and no id at all: no field
+  const small = crypto.randomBytes(1000);
+  assert.equal((await putRaw(s, 'one.bin', newId(), small, 3)).status, 200);
+  assert.equal((await s.put('/plain.bin', small)).status, 200);
+  const all = s.lines().filter((e) => e.action === 'upload' && e.result !== 'rejected');
+  assert.equal(all.length, 3);
+  assert.ok(!('resumed' in all[1]) && !('resumed' in all[2]));
+});
+
+test('blocked and scan-error lines carry the resume count too', async () => {
+  const s = await start();
+  const buf = crypto.randomBytes(1 * MB);
+  const run = async (name) => {
+    const id = newId();
+    await dropAfter(s, name, id, buf, 1, 0, 300000);
+    const h = await held(s, name, id, buf.length, 1);
+    return putRaw(s, name, id, buf.subarray(h), 1, { offset: h });
+  };
+  const a = await fakeIcap(BLOCK);
+  await scanner(s, a.port);
+  assert.equal((await run('bad.bin')).status, 422);
+  const b = await fakeIcap(FAULT);
+  await scanner(s, b.port, { failClosed: true });
+  assert.equal((await run('err.bin')).status, 502);
+  await scanner(s, b.port, { failClosed: false });
+  assert.equal((await run('open.bin')).status, 200);
+  // a blocked upload sent in one PUT has no field
+  await scanner(s, a.port);
+  assert.equal((await putRaw(s, 'one-bad.bin', newId(), buf, 1)).status, 422);
+  const bl = s.lines().filter((e) => e.action === 'upload_blocked');
+  assert.deepEqual(bl.map((e) => e.resumed), [1, undefined]);
+  const er = s.lines().filter((e) => e.action === 'upload_scan_error');
+  assert.deepEqual(er.map((e) => e.resumed), [1, 1]);
+});
+
+test('no upload id reaches the activity log, through successful and refused resumes', async () => {
+  const s = await start();
+  const buf = crypto.randomBytes(2 * MB), id = newId(), lm = 11, other = newId();
+  await dropAfter(s, 'sec.bin', id, buf, lm, 0, 700000);
+  const h = await held(s, 'sec.bin', id, buf.length, lm);
+  await putRaw(s, 'sec.bin', other, buf.subarray(h), lm, { offset: h });          // unknown id
+  await putRaw(s, 'sec.bin', id, buf.subarray(h - 5), lm, { offset: h - 5 });     // wrong offset
+  await putRaw(s, 'other.bin', id, buf.subarray(h), lm, { offset: h });           // wrong path
+  assert.equal((await putRaw(s, 'sec.bin', id, buf.subarray(h), lm, { offset: h })).status, 200);
+  const log = fs.readFileSync(s.logFile, 'utf8');
+  assert.ok(log.includes('"resumed":1'));
+  assert.ok(!log.includes(id) && !log.includes(other));
+});
