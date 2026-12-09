@@ -6,6 +6,7 @@
 - New: **The activity log says when an upload was resumed.** The entry shows how many times the upload had to carry on after a dropped connection.
 - Changed: **Unfinished uploads are kept for a day.** After that they are removed. They never show in the file list, search or zip downloads.
 - Changed: **Names ending in .part or .part.json are kept for unfinished uploads.** Files with such names can no longer be uploaded, and any already in the folder are hidden from the page.
+- Changed: **Before you upgrade, check for files named *.part.** Files ending in .part are removed when Pigeondrop starts, as before, and files ending in .part.json are now hidden from the page. Move or rename any you want to keep.
 
 ## v1.8.0 — 16 November 2026
 
