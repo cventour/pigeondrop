@@ -1015,7 +1015,9 @@ function headUpload(st) {
     x.timeout = 15000;
     x.onload = () => {
       const h = Number(x.getResponseHeader('X-Upload-Offset'));
-      resolve({ status: x.status, held: x.status === 200 && Number.isSafeInteger(h) && h >= 0 ? h : null });
+      const state = x.status === 200 ? x.getResponseHeader('X-Upload-State') : null;
+      resolve({ status: x.status, held: x.status === 200 && Number.isSafeInteger(h) && h >= 0 ? h : null,
+        state: state === 'scanning' || state === 'saved' || state === 'open' ? state : null });
     };
     x.onerror = x.ontimeout = x.onabort = () => resolve({ networkError: true });
     x.send();
@@ -1041,7 +1043,7 @@ function upload(file, card, mode) {
   const st = {
     id: newUploadId((a) => crypto.getRandomValues(a)),
     held: 0, resumes: 0, started: false, allSent: false, mismatchRetried: false, restarted: false,
-    failingSince: null, attempt: 0, timer: null, tick: null, stall: null, xhr: null,
+    failingSince: null, scanSince: null, attempt: 0, timer: null, tick: null, stall: null, xhr: null,
     resumedAt: null, loaded: 0, why: '', finish: null, resumeNow: null,
   };
   st.url = (withOffset, offset) => base + '?id=' + st.id + '&size=' + size + '&lastModified=' + file.lastModified
@@ -1180,9 +1182,25 @@ function upload(file, card, mode) {
     // No answer within a minute of the last byte (or of an empty-body request):
     // abort and ask again. The server finalises idempotently, so the retry is
     // an empty PUT at offset = size that re-attaches or returns the stored result.
-    let stalled = false, noAnswer = false;
+    // When it runs out, ask the server (HEAD) before touching the request: a
+    // scan can take far longer than a minute and is not a lost connection.
+    let stalled = false, noAnswer = false, settled = false, after = null;
     const watch = st.watch = makeResponseWatch(setTimeout, clearTimeout);
-    const armAnswer = (uploadDone) => watch.arm(responseWaitMs({ bodyBytes: size - offset, uploadDone }), () => { noAnswer = true; xhr.abort(); });
+    const onExpire = async () => {
+      if (settled) return;
+      const h = await headUpload(st);
+      if (settled || st.xhr !== xhr) return;      // the request answered meanwhile
+      const v = onAnswerTimeout({ headStatus: h.status, state: h.state, held: h.held, size, networkError: h.networkError });
+      if (v === 'keep-waiting') {
+        if (st.scanSince === null) st.scanSince = Date.now();
+        pct.textContent = 'still scanning…';      // neutral: no lost class, no countdown, no button
+        watch.arm(RESPONSE_WAIT_MS, onExpire);    // same request, no abort
+      } else if (v === 'ask-again') { after = () => send(size); xhr.abort(); }
+      else if (v === 'resume') { after = () => { st.allSent = false; resume(); }; xhr.abort(); }
+      else if (v === 'unknown') { after = unknownUpload; xhr.abort(); }
+      else { noAnswer = true; xhr.abort(); }      // silent: the amber retry path
+    };
+    const armAnswer = (uploadDone) => watch.arm(responseWaitMs({ bodyBytes: size - offset, uploadDone }), onExpire);
     if (empty && resuming) st.allSent = true;   // every byte is already on the server
     const armStall = () => {
       clearTimeout(st.stall);
@@ -1204,11 +1222,14 @@ function upload(file, card, mode) {
     };
     const lostConnection = () => {
       if (st.xhr !== xhr) return;
+      settled = true;
+      if (after) { const a = after; after = null; a(); return; }
       fault(noAnswer ? 'no answer from the server' : stalled ? 'connection stalled' : 'connection lost');
     };
     xhr.onerror = xhr.onabort = xhr.ontimeout = lostConnection;
     xhr.onload = async () => {
       if (st.xhr !== xhr) return;
+      settled = true; st.scanSince = null;
       watch.answer();
       let j = {};
       try { j = JSON.parse(xhr.responseText); } catch {}

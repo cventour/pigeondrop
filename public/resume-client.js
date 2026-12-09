@@ -127,3 +127,26 @@ function retryWindowOver({ failingSince, now }) {
 function stopClass(kind) {
   return kind === 'check' ? 'maybe' : 'err';
 }
+
+// The 60 s answer watch ran out; the page has asked the server with HEAD. What
+// now?
+//   keep-waiting  the server says it is scanning: leave the request alone, show
+//                 a neutral note, re-arm the watch
+//   ask-again     the result is stored, or every byte is held and nothing is
+//                 finalising: abort and send the empty PUT at offset = size
+//   resume        HEAD says bytes are missing although we thought all went (a
+//                 proxy still holds them): abort and take the normal resume
+//                 path (HEAD, then send from what the server holds)
+//   unknown       404: go through unknownUpload()
+//   silent        HEAD failed, timed out or was 5xx: the amber "no answer from
+//                 the server" retry path
+function onAnswerTimeout({ headStatus, state, held, size, networkError }) {
+  if (networkError || typeof headStatus !== 'number' || headStatus >= 500) return 'silent';
+  if (headStatus === 404) return 'unknown';
+  if (headStatus !== 200) return 'silent';
+  if (state === 'scanning') return 'keep-waiting';
+  if (state === 'saved') return 'ask-again';
+  if (typeof held === 'number' && held >= size) return 'ask-again';
+  if (typeof held === 'number') return 'resume';
+  return 'silent';
+}

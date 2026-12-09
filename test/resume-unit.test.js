@@ -292,7 +292,8 @@ const rc = {};
 vm.runInNewContext(fs.readFileSync(path.join(import.meta.dirname, '..', 'public', 'resume-client.js'), 'utf8')
   + ';this.newUploadId = newUploadId; this.backoffDelay = backoffDelay; this.RETRY_GIVE_UP_MS = RETRY_GIVE_UP_MS;'
   + 'this.classifyFailure = classifyFailure; this.onMismatch = onMismatch; this.resumedText = resumedText; this.shouldWatchStall = shouldWatchStall; this.onUnknown = onUnknown; this.countsAsResume = countsAsResume; this.retryContinues = retryContinues; this.allBytesSent = allBytesSent; this.retryReset = retryReset;'
-  + 'this.RESPONSE_WAIT_MS = RESPONSE_WAIT_MS; this.responseWaitMs = responseWaitMs; this.makeResponseWatch = makeResponseWatch; this.retryWindowOver = retryWindowOver; this.stopClass = stopClass;', rc);
+  + 'this.RESPONSE_WAIT_MS = RESPONSE_WAIT_MS; this.responseWaitMs = responseWaitMs; this.makeResponseWatch = makeResponseWatch; this.retryWindowOver = retryWindowOver; this.stopClass = stopClass;'
+  + 'this.onAnswerTimeout = onAnswerTimeout;', rc);
 
 test('newUploadId: 32 lowercase hex from 16 bytes of the given source', () => {
   let asked = 0;
@@ -507,3 +508,40 @@ test('stopClass: may-already-be-saved is a warning, the rest are errors', () => 
   assert.equal(rc.stopClass('stop'), 'err');
   assert.equal(rc.stopClass(undefined), 'err');
 });
+
+test('onAnswerTimeout: the table', () => {
+  const t = (o) => rc.onAnswerTimeout({ size: 100, ...o });
+  assert.equal(t({ headStatus: 200, state: 'scanning', held: 100 }), 'keep-waiting');
+  assert.equal(t({ headStatus: 200, state: 'saved', held: 100 }), 'ask-again');
+  assert.equal(t({ headStatus: 200, state: 'open', held: 100 }), 'ask-again');   // all held, finalise not started
+  assert.equal(t({ headStatus: 200, state: 'open', held: 40 }), 'resume');       // proxy still holds bytes
+  assert.equal(t({ headStatus: 200, held: 100 }), 'ask-again');                  // old server, no state header
+  assert.equal(t({ headStatus: 404 }), 'unknown');
+  assert.equal(t({ networkError: true }), 'silent');
+  assert.equal(t({ headStatus: 500 }), 'silent');
+  assert.equal(t({ headStatus: 503 }), 'silent');
+  assert.equal(t({ headStatus: 200, held: null }), 'silent');
+});
+
+test('keep-waiting re-arms the watch and never aborts; the failure clock stays untouched', () => {
+  const c = fakeClock(); const w = rc.makeResponseWatch(c.setT, c.clearT);
+  let aborts = 0, expiries = 0; const st = { failingSince: null, scanSince: null, attempt: 0 };
+  let now = 0;
+  const onExpire = () => {
+    expiries++;
+    const v = rc.onAnswerTimeout({ headStatus: 200, state: 'scanning', held: 100, size: 100 });
+    if (v === 'keep-waiting') { if (st.scanSince === null) st.scanSince = now; w.arm(rc.RESPONSE_WAIT_MS, onExpire); }
+    else aborts++;
+  };
+  w.arm(rc.responseWaitMs({ bodyBytes: 0, uploadDone: false }), onExpire);
+  for (let i = 0; i < 5; i++) { now += 60000; c.tick(60000); }
+  assert.equal(expiries, 5); assert.equal(aborts, 0); assert.equal(w.pending(), true);
+  assert.equal(st.failingSince, null); assert.equal(st.attempt, 0);
+  assert.equal(rc.retryWindowOver({ failingSince: st.failingSince, now: 1e12 }), false);
+});
+
+test('a failing connection still gives up through the old path', () => {
+  assert.equal(rc.retryWindowOver({ failingSince: 0, now: rc.RETRY_GIVE_UP_MS + 1 }), true);
+  assert.equal(rc.onAnswerTimeout({ headStatus: 500, size: 1 }), 'silent');
+});
+
