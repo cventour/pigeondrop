@@ -293,7 +293,7 @@ vm.runInNewContext(fs.readFileSync(path.join(import.meta.dirname, '..', 'public'
   + ';this.newUploadId = newUploadId; this.backoffDelay = backoffDelay; this.RETRY_GIVE_UP_MS = RETRY_GIVE_UP_MS;'
   + 'this.classifyFailure = classifyFailure; this.onMismatch = onMismatch; this.resumedText = resumedText; this.shouldWatchStall = shouldWatchStall; this.onUnknown = onUnknown; this.countsAsResume = countsAsResume; this.retryContinues = retryContinues; this.allBytesSent = allBytesSent; this.retryReset = retryReset;'
   + 'this.RESPONSE_WAIT_MS = RESPONSE_WAIT_MS; this.responseWaitMs = responseWaitMs; this.makeResponseWatch = makeResponseWatch; this.retryWindowOver = retryWindowOver; this.stopClass = stopClass;'
-  + 'this.onAnswerTimeout = onAnswerTimeout;', rc);
+  + 'this.onAnswerTimeout = onAnswerTimeout; this.scanWaitOver = scanWaitOver; this.SCAN_GIVE_UP_MS = SCAN_GIVE_UP_MS; this.scanStopView = scanStopView;', rc);
 
 test('newUploadId: 32 lowercase hex from 16 bytes of the given source', () => {
   let asked = 0;
@@ -538,6 +538,15 @@ test('keep-waiting re-arms the watch and never aborts; the failure clock stays u
   assert.equal(expiries, 5); assert.equal(aborts, 0); assert.equal(w.pending(), true);
   assert.equal(st.failingSince, null); assert.equal(st.attempt, 0);
   assert.equal(rc.retryWindowOver({ failingSince: st.failingSince, now: 1e12 }), false);
+  assert.equal(rc.scanWaitOver({ scanSince: st.scanSince, now }), false);
+});
+
+test('scanWaitOver: 30 minutes on its own clock', () => {
+  assert.equal(rc.SCAN_GIVE_UP_MS, 30 * 60 * 1000);
+  assert.equal(rc.scanWaitOver({ scanSince: null, now: 1e12 }), false);
+  assert.equal(rc.scanWaitOver({ scanSince: 1000, now: 1000 + 30 * 60 * 1000 - 1 }), false);
+  assert.equal(rc.scanWaitOver({ scanSince: 1000, now: 1000 + 30 * 60 * 1000 }), false);
+  assert.equal(rc.scanWaitOver({ scanSince: 1000, now: 1000 + 30 * 60 * 1000 + 1 }), true);
 });
 
 test('a failing connection still gives up through the old path', () => {
@@ -545,3 +554,9 @@ test('a failing connection still gives up through the old path', () => {
   assert.equal(rc.onAnswerTimeout({ headStatus: 500, size: 1 }), 'silent');
 });
 
+test('scan too long: warning style, exact text and button, not an error', () => {
+  const v = rc.scanStopView();
+  assert.deepEqual({ ...v }, { cls: 'maybe', text: 'scan is taking too long, check the file list', button: 'Check again' });
+  assert.notEqual(v.cls, 'err');
+  assert.equal(rc.stopClass('scan'), 'maybe');
+});

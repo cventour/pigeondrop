@@ -123,9 +123,24 @@ function retryWindowOver({ failingSince, now }) {
 }
 
 // Class for a card that stopped. 'check' (every byte went, the answer was
-// lost, the file may well be saved) is a warning; everything else is an error.
+// lost, the file may well be saved) and 'scan' (the scan outlasted our patience,
+// the file may well be saved) are warnings; everything else is an error.
 function stopClass(kind) {
-  return kind === 'check' ? 'maybe' : 'err';
+  return kind === 'check' || kind === 'scan' ? 'maybe' : 'err';
+}
+
+// A scan that runs on is not a failing connection and has its own clock. Past
+// this long we stop waiting, without calling it a failure.
+const SCAN_GIVE_UP_MS = 30 * 60 * 1000;
+
+// True once the server has been scanning for longer than we will wait.
+function scanWaitOver({ scanSince, now }) {
+  return scanSince !== null && now - scanSince > SCAN_GIVE_UP_MS;
+}
+
+// The card for a scan we stopped waiting on: a warning, not an error.
+function scanStopView() {
+  return { cls: stopClass('scan'), text: 'scan is taking too long, check the file list', button: 'Check again' };
 }
 
 // The 60 s answer watch ran out; the page has asked the server with HEAD. What

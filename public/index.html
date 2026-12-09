@@ -1151,6 +1151,33 @@ function upload(file, card, mode) {
     resumeBtn('Resume now');
   };
 
+  // The scan has run past what we will wait for. Not a failure: warning look,
+  // refresh the list, and a button that asks the server again with the same id.
+  const scanTooLong = () => {
+    const v = scanStopView();
+    stopTimers();
+    card.classList.remove('lost');
+    fail(card, pct, v.text, file, false, undefined, v.cls);
+    refresh();
+    const b = document.createElement('button');
+    b.className = 'q-retry'; b.textContent = v.button;
+    b.onclick = () => new Promise((r) => { st.finish = r; st.scanSince = null; checkAgain(); }).then(refresh);
+    card.append(b);
+    end();
+  };
+
+  // HEAD, then the empty-body PUT at offset = size, with the same id.
+  const checkAgain = async () => {
+    clearAlerts();
+    pct.textContent = 'checking…';
+    const h = await headUpload(st);
+    const v = onAnswerTimeout({ headStatus: h.status, state: h.state, held: h.held, size, networkError: h.networkError });
+    if (v === 'silent') fault('connection lost');
+    else if (v === 'unknown') unknownUpload();
+    else if (v === 'resume') { st.allSent = false; resume(); }
+    else send(size);
+  };
+
   // Ask what the server holds, then send the rest.
   const resume = async () => {
     pct.textContent = 'reconnecting…';
@@ -1193,6 +1220,7 @@ function upload(file, card, mode) {
       const v = onAnswerTimeout({ headStatus: h.status, state: h.state, held: h.held, size, networkError: h.networkError });
       if (v === 'keep-waiting') {
         if (st.scanSince === null) st.scanSince = Date.now();
+        if (scanWaitOver({ scanSince: st.scanSince, now: Date.now() })) { after = scanTooLong; xhr.abort(); return; }
         pct.textContent = 'still scanning…';      // neutral: no lost class, no countdown, no button
         watch.arm(RESPONSE_WAIT_MS, onExpire);    // same request, no abort
       } else if (v === 'ask-again') { after = () => send(size); xhr.abort(); }
