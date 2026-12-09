@@ -843,7 +843,12 @@ function drain(req, res) {
   const arm = () => { if (!req.complete) req.setTimeout(UPLOAD_IDLE_MS, () => req.destroy()); };
   arm();
   res.once('finish', arm);           // Node swaps in its keep-alive timer when the answer is sent
-  req.once('end', () => req.setTimeout(0));
+  // If the answer already went out, the socket is idle between requests:
+  // give it back Node's keep-alive timer rather than no timer at all.
+  req.once('end', () => {
+    if (res.writableFinished && !res.destroyed) req.socket?.setTimeout(server.keepAliveTimeout);
+    else req.setTimeout(0);
+  });
 }
 
 // A write failed for another reason: say so, then close the connection, with
@@ -1532,6 +1537,8 @@ setInterval(() => {
 // starts, however well it is going. Uploads are bounded by going idle instead
 // (watchIdle); slow or missing headers are still cut by headersTimeout.
 server.requestTimeout = 0;
+// KEEP_ALIVE_MS exists only for the tests, to see an idle socket closed quickly.
+if (Number(process.env.KEEP_ALIVE_MS) > 0) server.keepAliveTimeout = Number(process.env.KEEP_ALIVE_MS);
 server.listen(PORT, HOST, () => {
   console.log(`${TITLE} — serving ${ROOT} on http://${HOST}:${PORT}`);
 });

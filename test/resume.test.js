@@ -1201,3 +1201,24 @@ test('a clean verdict is not reused once the part changed', async () => {
   assert.equal(r.status, 200, r.text);
   assert.equal(ic.seen.reqmods, 2, 'changed bytes are scanned again');
 });
+
+test('after a drained 507 an idle keep-alive socket is still closed by the server', async () => {
+  const s = await start({ PIGEONDROP_TEST_ENOSPC_AFTER: '100000', KEEP_ALIVE_MS: '800' });
+  const total = 3 * MB;
+  const agent = new http.Agent({ keepAlive: true });
+  const t = await new Promise((resolve) => {
+    const out = { status: null, answeredAt: 0, endedAt: 0, closedAt: 0 };
+    const req = http.request({ host: '127.0.0.1', port: s.port, method: 'PUT', agent, path: '/api/upload/ka.bin',
+      headers: { 'user-agent': UA, 'content-length': total } }, (res) => { out.status = res.statusCode; res.resume(); });
+    req.on('error', () => {});
+    req.on('socket', (sock) => sock.on('close', () => { out.closedAt = Date.now(); resolve(out); }));
+    req.write(crypto.randomBytes(MB));
+    // Send the rest only after the answer, so the body ends once the response is out.
+    setTimeout(() => { out.endedAt = Date.now(); req.end(crypto.randomBytes(total - MB)); }, 700);
+    setTimeout(() => resolve(out), 6000);
+  });
+  agent.destroy();
+  assert.equal(t.status, 507);
+  assert.ok(t.closedAt > 0, 'the idle socket was closed by the server');
+  assert.ok(t.closedAt - t.endedAt < 3500, `closed ${t.closedAt - t.endedAt} ms after the body ended`);
+});
