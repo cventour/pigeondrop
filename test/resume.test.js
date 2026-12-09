@@ -121,10 +121,14 @@ function raw(s, method, p, { headers = {}, body = null, send = null } = {}) {
   return new Promise((resolve, reject) => {
     const h = { 'user-agent': UA, ...headers };
     if (body && !send && !h['transfer-encoding'] && h['content-length'] === undefined) h['content-length'] = body.length;
-    const req = http.request({ host: '127.0.0.1', port: s.port, method, path: p, headers: h, agent: false }, (res) => {
+    // Keep-alive, as a browser would: a refused request's body is then drained
+    // rather than cut off by a reset before the client has read the answer.
+    const agent = new http.Agent({ keepAlive: true });
+    const req = http.request({ host: '127.0.0.1', port: s.port, method, path: p, headers: h, agent }, (res) => {
       const chunks = [];
       res.on('data', (c) => chunks.push(c));
       res.on('end', () => {
+        agent.destroy();
         const text = Buffer.concat(chunks).toString('utf8');
         let j = null; try { j = JSON.parse(text); } catch {}
         resolve({ status: res.statusCode, headers: res.headers, text, json: j });
