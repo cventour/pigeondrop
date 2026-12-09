@@ -637,6 +637,7 @@ async function resumable(req, res, full, name, q) {
         // second request for the same id waits for it instead of racing it.
         partials.set(id, e);
         e.ready = (async () => {
+          let made = false;           // only what this request created is ever removed
           try {
             try {
               const st = await fsp.statfs(await nearest(dir));
@@ -644,17 +645,22 @@ async function resumable(req, res, full, name, q) {
             } catch (err) { if (err.space) throw err; }
             await fsp.mkdir(dir, { recursive: true });
             await (await fsp.open(e.part, 'wx')).close();
+            made = true;
             await writeSidecar(e.json, { ...e.meta });
           } catch (err) {
             partials.delete(id);
-            await fsp.rm(e.part, { force: true }).catch(() => {});
-            await fsp.rm(e.json, { force: true }).catch(() => {});
+            if (made) {
+              await fsp.rm(e.part, { force: true }).catch(() => {});
+              await fsp.rm(e.json, { force: true }).catch(() => {});
+            }
+            if (err.code === 'EEXIST') err.taken = true;
             throw err;
           }
         })();
         e.ready.catch(() => {});
         try { await e.ready; }
         catch (err) {
+          if (err.taken) return { deny: [404, { error: 'unknown upload' }, 'unknown upload'] };
           if (err.space) return { deny: [507, { error: 'not enough free disk space' }, 'not enough free disk space'] };
           throw err;
         }
@@ -780,10 +786,13 @@ function finalise(entry, req) {
       const cfg = settings.icap;
       let scan = 'off', note;
       let out = null;
+      // The answer is stored before the entry is dropped, so at every await
+      // either the entry, the running finalise or the stored result can be found.
+      let cleanup = null;
       if (cfg.enabled) {
         const r = await scanFile(entry.part, m.name, cfg);
         if (r.verdict === 'blocked') {
-          await dropEntry(entry);
+          cleanup = () => dropEntry(entry);
           logActivity(req, 'upload_blocked', { path: m.path, size: m.size, reason: r.reason,
             ...(r.threat ? { threat: r.threat } : {}) });
           out = { status: 422, body: { error: 'blocked', reason: r.reason, threat: r.threat, name: m.name } };
@@ -791,7 +800,7 @@ function finalise(entry, req) {
           logActivity(req, 'upload_scan_error', { path: m.path, size: m.size, reason: r.detail,
             result: cfg.failClosed ? 'rejected' : 'accepted' });
           if (cfg.failClosed) {
-            await dropEntry(entry);
+            cleanup = () => dropEntry(entry);
             out = { status: 502, body: { error: 'scan failed', detail: r.detail, name: m.name } };
           } else { scan = 'skipped'; note = r.detail; }
         } else scan = 'clean';
@@ -803,20 +812,21 @@ function finalise(entry, req) {
         let finalName = m.name, target = path.join(entry.dir, finalName);
         const exists = fs.existsSync(target);
         if (exists && m.mode === null) {
-          await dropEntry(entry);
+          cleanup = () => dropEntry(entry);
           logActivity(req, 'upload', { path: m.path, result: 'rejected', reason: 'exists' });
           out = { status: 409, body: { error: 'exists', name: m.name } };
         } else {
           if (exists && m.mode === 'keep') { finalName = freeName(entry.dir, m.name); target = path.join(entry.dir, finalName); }
           const replaced = m.mode === 'replace' && exists;
           await fsp.rename(entry.part, target);
-          await dropEntry(entry, { part: false });
+          cleanup = () => dropEntry(entry, { part: false });
           const st = await fsp.stat(target);
           if (scan !== 'skipped') logActivity(req, 'upload', { path: relPath(target), size: st.size, result: scan, ...(replaced ? { replaced: true } : {}) });
           out = { status: 200, body: { ok: true, name: finalName, size: st.size, scan, note } };
         }
       }
       results.set(id, { path: m.path, size: m.size, lastModified: m.lastModified, ...out, at: Date.now() });
+      await cleanup();
       return out;
     } catch {
       // Unexpected: keep the partial so a retry at offset=size runs this again.
@@ -836,7 +846,7 @@ async function upload(req, res, rel, q) {
   if (!safeName(name)) { req.resume(); return refuse(req, res, 'upload', 400, 'bad filename', { path: relPath(full) }); }
   // Names that look like our own partial files would be swept as debris, or
   // collide with one; and a name needs room for the longest suffix we add.
-  if (isPartialName(name)) { req.resume(); return refuse(req, res, 'upload', 400, 'bad filename', { path: relPath(full) }); }
+  if (isPartialName(name) || /\.[0-9a-f]{32}$/i.test(name)) { req.resume(); return refuse(req, res, 'upload', 400, 'bad filename', { path: relPath(full) }); }
   if (nameTooLong(name)) { req.resume(); return refuse(req, res, 'upload', 400, 'file name too long', { path: relPath(full) }); }
   if (q.id) return resumable(req, res, full, name, q);
 

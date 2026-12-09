@@ -529,3 +529,32 @@ test('a file name that looks like a partial, or is too long to carry one, is ref
   assert.equal((await s.put('/ok.txt', 'hello')).status, 200);
   assert.equal(fs.readFileSync(path.join(s.root, 'ok.txt'), 'utf8'), 'hello');
 });
+
+test('a name that ends in an upload id is refused, so it cannot touch a live partial', async () => {
+  const s = await start();
+  const buf = crypto.randomBytes(500000), id = newId();
+  await dropAfter(s, 'x', id, buf, 1, 0, 200000);
+  const h = await held(s, 'x', id, buf.length, 1);
+  const before = fs.readFileSync(partFile(s, 'x', id));
+  for (const hex of [id, id.toUpperCase()]) {
+    const r = await s.put('/x.' + hex, 'evil');
+    assert.equal(r.status, 400);
+    assert.deepEqual(await r.json(), { error: 'bad filename' });
+    const r2 = await raw(s, 'PUT', `/api/upload/x.${hex}${query(newId(), 4, 1)}`, { body: Buffer.from('evil') });
+    assert.equal(r2.status, 400);
+  }
+  assert.ok(fs.readFileSync(partFile(s, 'x', id)).equals(before));
+  assert.equal(before.length, h);
+});
+
+test('a first PUT that finds a file at its partial name leaves it alone and answers 404', async () => {
+  const s = await start();
+  const id = newId(), buf = crypto.randomBytes(1000);
+  fs.writeFileSync(partFile(s, 'p.bin', id), 'planted');
+  const r = await raw(s, 'PUT', `/api/upload/p.bin${query(id, buf.length, 1)}`, { body: buf });
+  assert.equal(r.status, 404);
+  assert.deepEqual(r.json, { error: 'unknown upload' });
+  assert.equal(fs.readFileSync(partFile(s, 'p.bin', id), 'utf8'), 'planted');
+  assert.ok(!fs.existsSync(partFile(s, 'p.bin', id) + '.json'));
+  assert.ok(!r.text.includes(id));
+});
