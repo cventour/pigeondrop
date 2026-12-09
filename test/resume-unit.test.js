@@ -293,7 +293,7 @@ vm.runInNewContext(fs.readFileSync(path.join(import.meta.dirname, '..', 'public'
   + ';this.newUploadId = newUploadId; this.backoffDelay = backoffDelay; this.RETRY_GIVE_UP_MS = RETRY_GIVE_UP_MS;'
   + 'this.classifyFailure = classifyFailure; this.onMismatch = onMismatch; this.resumedText = resumedText; this.shouldWatchStall = shouldWatchStall; this.onUnknown = onUnknown; this.countsAsResume = countsAsResume; this.retryContinues = retryContinues; this.allBytesSent = allBytesSent; this.retryReset = retryReset;'
   + 'this.RESPONSE_WAIT_MS = RESPONSE_WAIT_MS; this.responseWaitMs = responseWaitMs; this.makeResponseWatch = makeResponseWatch; this.retryWindowOver = retryWindowOver; this.stopClass = stopClass;'
-  + 'this.onAnswerTimeout = onAnswerTimeout; this.scanWaitOver = scanWaitOver; this.SCAN_GIVE_UP_MS = SCAN_GIVE_UP_MS; this.scanStopView = scanStopView;', rc);
+  + 'this.onAnswerTimeout = onAnswerTimeout; this.scanWaitOver = scanWaitOver; this.SCAN_GIVE_UP_MS = SCAN_GIVE_UP_MS; this.scanStopView = scanStopView; this.answerExpiry = answerExpiry; this.gaveUpView = gaveUpView;', rc);
 
 test('newUploadId: 32 lowercase hex from 16 bytes of the given source', () => {
   let asked = 0;
@@ -552,6 +552,7 @@ test('scanWaitOver: 30 minutes on its own clock', () => {
 test('a failing connection still gives up through the old path', () => {
   assert.equal(rc.retryWindowOver({ failingSince: 0, now: rc.RETRY_GIVE_UP_MS + 1 }), true);
   assert.equal(rc.onAnswerTimeout({ headStatus: 500, size: 1 }), 'silent');
+  assert.deepEqual({ ...rc.gaveUpView('no answer from the server') }, { cls: 'err', text: 'no answer from the server \u00b7 gave up retrying' });
 });
 
 test('scan too long: warning style, exact text and button, not an error', () => {
@@ -559,4 +560,27 @@ test('scan too long: warning style, exact text and button, not an error', () => 
   assert.deepEqual({ ...v }, { cls: 'maybe', text: 'scan is taking too long, check the file list', button: 'Check again' });
   assert.notEqual(v.cls, 'err');
   assert.equal(rc.stopClass('scan'), 'maybe');
+});
+
+test('answerExpiry: scanning clears the failure clock and keeps its own; stale HEAD ignored', () => {
+  const T = 1000, now = T + 29 * 60 * 1000;
+  const scan = { status: 200, state: 'scanning', held: 10 };
+  // an earlier blip left failingSince set; a long scan must not feed it
+  let r = rc.answerExpiry({ settled: false, head: scan, size: 10, scanSince: T, failingSince: T, attempt: 3, now });
+  assert.deepEqual({ ...r }, { action: 'keep-waiting', scanSince: T, failingSince: null, attempt: 0 });
+  assert.equal(rc.retryWindowOver({ failingSince: r.failingSince, now: now + 3600000 }), false);
+  // first keep-waiting starts the scan clock
+  r = rc.answerExpiry({ settled: false, head: scan, size: 10, scanSince: null, failingSince: T, attempt: 1, now });
+  assert.equal(r.scanSince, now);
+  // past 30 minutes of scanning
+  r = rc.answerExpiry({ settled: false, head: scan, size: 10, scanSince: T, failingSince: null, attempt: 0, now: T + rc.SCAN_GIVE_UP_MS + 1 });
+  assert.equal(r.action, 'too-long');
+  // stale HEAD after the request settled
+  r = rc.answerExpiry({ settled: true, head: scan, size: 10, scanSince: null, failingSince: T, attempt: 2, now });
+  assert.deepEqual({ ...r }, { action: 'ignore', scanSince: null, failingSince: T, attempt: 2 });
+  // other answers leave the clocks alone
+  r = rc.answerExpiry({ settled: false, head: { networkError: true }, size: 10, scanSince: null, failingSince: T, attempt: 2, now });
+  assert.deepEqual({ ...r }, { action: 'silent', scanSince: null, failingSince: T, attempt: 2 });
+  for (const [head, action] of [[{ status: 200, state: 'saved', held: 10 }, 'ask-again'], [{ status: 200, state: 'open', held: 4 }, 'resume'], [{ status: 404 }, 'unknown']])
+    assert.equal(rc.answerExpiry({ settled: false, head, size: 10, scanSince: null, failingSince: null, attempt: 0, now }).action, action);
 });

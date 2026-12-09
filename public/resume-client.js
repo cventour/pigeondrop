@@ -165,3 +165,23 @@ function onAnswerTimeout({ headStatus, state, held, size, networkError }) {
   if (typeof held === 'number') return 'resume';
   return 'silent';
 }
+
+// What the page does when the answer watch expires and HEAD has (or has not)
+// come back. `settled` means the request itself already answered or failed, so
+// the HEAD result is stale. A HEAD 200 that says scanning proves the link works,
+// so it also clears the failure clock; the scan has its own clock (scanSince).
+// Returns { action, scanSince, failingSince, attempt }; action is ignore,
+// keep-waiting, too-long, ask-again, resume, unknown or silent.
+function answerExpiry({ settled, head, size, scanSince, failingSince, attempt, now }) {
+  const same = { scanSince, failingSince, attempt };
+  if (settled) return { action: 'ignore', ...same };
+  const v = onAnswerTimeout({ headStatus: head.status, state: head.state, held: head.held, size, networkError: head.networkError });
+  if (v !== 'keep-waiting') return { action: v, ...same };
+  const since = scanSince === null ? now : scanSince;
+  return { action: scanWaitOver({ scanSince: since, now }) ? 'too-long' : 'keep-waiting', scanSince: since, failingSince: null, attempt: 0 };
+}
+
+// The card after automatic retries are over: still the red error look.
+function gaveUpView(label) {
+  return { cls: stopClass(), text: label + ' \u00b7 gave up retrying' };
+}

@@ -1131,8 +1131,9 @@ function upload(file, card, mode) {
     st.resumeNow = () => { stopTimers(); clearAlerts(); resume(); };
     if (retryWindowOver({ failingSince: st.failingSince, now: Date.now() })) {
       // Automatic retries are over; Retry now does what Resume now does.
-      pct.textContent = label + ' · gave up retrying';
-      card.classList.add('err');
+      const g = gaveUpView(label);
+      pct.textContent = g.text;
+      card.classList.add(g.cls);
       const b = document.createElement('button');
       b.className = 'q-retry'; b.textContent = 'Retry';
       // The first promise is long settled, so this run gets its own.
@@ -1216,14 +1217,16 @@ function upload(file, card, mode) {
     const onExpire = async () => {
       if (settled) return;
       const h = await headUpload(st);
-      if (settled || st.xhr !== xhr) return;      // the request answered meanwhile
-      const v = onAnswerTimeout({ headStatus: h.status, state: h.state, held: h.held, size, networkError: h.networkError });
+      if (st.xhr !== xhr) return;
+      const r = answerExpiry({ settled, head: h, size, scanSince: st.scanSince, failingSince: st.failingSince, attempt: st.attempt, now: Date.now() });
+      if (r.action === 'ignore') return;           // the request answered meanwhile
+      st.scanSince = r.scanSince; st.failingSince = r.failingSince; st.attempt = r.attempt;
+      const v = r.action;
       if (v === 'keep-waiting') {
-        if (st.scanSince === null) st.scanSince = Date.now();
-        if (scanWaitOver({ scanSince: st.scanSince, now: Date.now() })) { after = scanTooLong; xhr.abort(); return; }
         pct.textContent = 'still scanning…';      // neutral: no lost class, no countdown, no button
         watch.arm(RESPONSE_WAIT_MS, onExpire);    // same request, no abort
-      } else if (v === 'ask-again') { after = () => send(size); xhr.abort(); }
+      } else if (v === 'too-long') { after = scanTooLong; xhr.abort(); }
+      else if (v === 'ask-again') { after = () => send(size); xhr.abort(); }
       else if (v === 'resume') { after = () => { st.allSent = false; resume(); }; xhr.abort(); }
       else if (v === 'unknown') { after = unknownUpload; xhr.abort(); }
       else { noAnswer = true; xhr.abort(); }      // silent: the amber retry path
