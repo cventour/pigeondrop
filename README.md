@@ -558,8 +558,14 @@ a half-sent file never looks complete and a file being scanned is never
 downloadable. Unfinished uploads are hidden from listing, search, zips and
 every file operation, and they survive a restart. One that has seen no activity
 for `PARTIAL_TTL_HOURS` is removed; the check runs about every 15 minutes. Names
-ending in `.part` or `.part.json` (any case), or in a 32-character hex id, are
-refused so they cannot collide with these files.
+ending in `.part`, `.part.json` or `.part.json.tmp` (any case), or in a
+32-character hex id, are refused so they cannot collide with these files, and
+so are names too long to carry the partial suffix (over about 208 bytes).
+
+If you upgrade a folder that already holds files or folders named `*.part` or
+`*.part.json` (any case), they are now hidden. They cannot be downloaded,
+renamed or deleted from the page; remove them on the server if you want them
+gone.
 
 The upload id is the only key to an unfinished upload. On plain HTTP, anyone
 who can read the network traffic can see it and could continue or interfere
@@ -576,8 +582,12 @@ PUT  /api/upload/<path>?id=<id>&size=<bytes>&lastModified=<ms>&offset=<held>
 ```
 
 `HEAD` answers with `X-Upload-Offset`, the bytes held, or 404 if nothing is held.
-The second `PUT` sends only the bytes from `offset`, with a matching
-`Content-Length`. Errors: 400 bad request, 404 unknown upload, 409 resume
+For a few minutes after an upload finishes it answers with the full size, so a
+client that missed the final reply can see that the file is already saved. A
+`HEAD` with a bad query is 400. The first `PUT` needs a `Content-Length` equal
+to `size` (411 without one). The second `PUT` sends only the bytes from
+`offset`, with a matching `Content-Length`. Without an `id`, a stray `size`,
+`lastModified` or `offset` gets 400, and so does any repeated parameter. Errors: 400 bad request, 404 unknown upload, 409 resume
 mismatch (the reply says what is `held`) or file exists, 411 no length, 413 too
 large, 429 too many unfinished uploads, 507 disk full, and 422 or 502 for a
 scan verdict.
