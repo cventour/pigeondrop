@@ -73,6 +73,9 @@ test('partial names', () => {
   assert.equal(sidecarName('a.iso', ID), `a.iso.${ID}.part.json`);
   for (const n of ['a.part', `a.${ID}.part`, `a.${ID}.part.json`, `a.${ID}.part.json.tmp`])
     assert.equal(isPartialName(n), true, n);
+  // case-insensitive filesystems: x.PART is the same file as x.part
+  for (const n of ['x.PART', 'x.Part.JSON', 'x.part.Json.TMP', `x.${ID}.PART`])
+    assert.equal(isPartialName(n), true, n);
   for (const n of ['report.pdf', 'part', 'x.partial', 'x.part.txt', 'x.json'])
     assert.equal(isPartialName(n), false, n);
   assert.equal(PART_SUFFIX_MAX, Buffer.byteLength(`.${ID}.part.json.tmp`));
@@ -267,5 +270,17 @@ test('a lastActivity in the future cannot pin an upload forever', async () => {
   // a future stamp counts as 'now' in a sweep: not expired yet, and never ahead of the clock
   assert.deepEqual(await sweepPartials(reg2, now, TTL), []);
   assert.equal(reg2.size, 1);
+  fs.rmSync(root, { recursive: true });
+});
+
+test('scanPartials leaves upper-case .PART files alone: only lower-case new-style names are ours', async () => {
+  const root = tmp(), now = 1_800_000_000_000;
+  fs.writeFileSync(path.join(root, 'x.PART'), 'user data');
+  fs.writeFileSync(path.join(root, 'y.Part.JSON'), '{}');
+  const { registry, removed } = await scanPartials(root, now, TTL);
+  assert.equal(registry.size, 0);
+  assert.deepEqual(removed, []);
+  assert.equal(fs.readFileSync(path.join(root, 'x.PART'), 'utf8'), 'user data');
+  assert.equal(fs.existsSync(path.join(root, 'y.Part.JSON')), true);
   fs.rmSync(root, { recursive: true });
 });

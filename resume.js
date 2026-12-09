@@ -44,7 +44,7 @@ export const partName = (name, id) => `${name}.${id}.part`;
 export const sidecarName = (name, id) => `${name}.${id}.part.json`;
 // The longest suffix ever added to a name.
 export const PART_SUFFIX_MAX = Buffer.byteLength('.' + 'f'.repeat(32) + '.part.json.tmp');
-export const isPartialName = (name) => /\.part(\.json(\.tmp)?)?$/.test(name);
+export const isPartialName = (name) => /\.part(\.json(\.tmp)?)?$/i.test(name);
 export const nameTooLong = (name) => Buffer.byteLength(name) + PART_SUFFIX_MAX > 255;
 
 export function validateSidecar(o) {
