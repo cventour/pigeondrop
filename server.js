@@ -936,38 +936,63 @@ function finalise(entry, req) {
       // The answer is stored before the entry is dropped, so at every await
       // either the entry, the running finalise or the stored result can be found.
       let cleanup = null;
+      // Never publish a file that is not the size that was promised: the part
+      // may have lost its start or its tail since the last request. Checked
+      // before the scan, so a short part is never sent to the scanner.
+      const sizeOf = async () => {
+        try { return await fsp.stat(entry.part); }
+        catch (err) {
+          if (err.code !== 'ENOENT') throw err;
+          return null;
+        }
+      };
+      const mismatch = async (have) => {
+        m.state = 'open';
+        await saveMeta(entry).catch(() => {});
+        return { status: 409, body: { error: 'resume mismatch', held: have } };
+      };
+      const before = await sizeOf();
+      if (!before) {
+        await dropEntry(entry, { part: false });
+        return { status: 404, body: { error: 'unknown upload' } };
+      }
+      if (before.size !== m.size) return await mismatch(before.size);
+
       if (cfg.enabled) {
-        const r = await scanFile(entry.part, m.name, cfg);
-        if (r.verdict === 'blocked') {
-          cleanup = () => dropEntry(entry);
-          logActivity(req, 'upload_blocked', { path: m.path, size: m.size, reason: r.reason,
-            ...(r.threat ? { threat: r.threat } : {}), ...resumed });
-          out = { status: 422, body: { error: 'blocked', reason: r.reason, threat: r.threat, name: m.name } };
-        } else if (r.verdict === 'error') {
-          logActivity(req, 'upload_scan_error', { path: m.path, size: m.size, reason: r.detail,
-            result: cfg.failClosed ? 'rejected' : 'accepted', ...resumed });
-          if (cfg.failClosed) {
+        // A clean (or skipped) verdict from an earlier try is reused while the
+        // part is byte-for-byte the file it was given for: same size and mtime.
+        const v = entry.verdict;
+        if (v && v.size === before.size && v.mtimeMs === before.mtimeMs) { scan = v.scan; note = v.note; }
+        else {
+          entry.verdict = null;
+          const r = await scanFile(entry.part, m.name, cfg);
+          if (r.verdict === 'blocked') {
             cleanup = () => dropEntry(entry);
-            out = { status: 502, body: { error: 'scan failed', detail: r.detail, name: m.name } };
-          } else { scan = 'skipped'; note = r.detail; }
-        } else scan = 'clean';
+            logActivity(req, 'upload_blocked', { path: m.path, size: m.size, reason: r.reason,
+              ...(r.threat ? { threat: r.threat } : {}), ...resumed });
+            out = { status: 422, body: { error: 'blocked', reason: r.reason, threat: r.threat, name: m.name } };
+          } else if (r.verdict === 'error') {
+            logActivity(req, 'upload_scan_error', { path: m.path, size: m.size, reason: r.detail,
+              result: cfg.failClosed ? 'rejected' : 'accepted', ...resumed });
+            if (cfg.failClosed) {
+              cleanup = () => dropEntry(entry);
+              out = { status: 502, body: { error: 'scan failed', detail: r.detail, name: m.name } };
+            } else { scan = 'skipped'; note = r.detail; }
+          } else scan = 'clean';
+          if (!out) {
+            // The part may have changed while it was being scanned.
+            const after = await sizeOf();
+            if (!after) {
+              await dropEntry(entry, { part: false });
+              return { status: 404, body: { error: 'unknown upload' } };
+            }
+            if (after.size !== m.size) return await mismatch(after.size);
+            if (after.mtimeMs === before.mtimeMs) entry.verdict = { size: after.size, mtimeMs: after.mtimeMs, scan, note };
+          }
+        }
       }
 
       if (!out) {
-        // Never publish a file that is not the size that was promised: the
-        // part may have lost its start or its tail since the last request.
-        let have;
-        try { have = (await fsp.stat(entry.part)).size; }
-        catch (err) {
-          if (err.code !== 'ENOENT') throw err;
-          await dropEntry(entry, { part: false });
-          return { status: 404, body: { error: 'unknown upload' } };
-        }
-        if (have !== m.size) {
-          m.state = 'open';
-          await saveMeta(entry).catch(() => {});
-          return { status: 409, body: { error: 'resume mismatch', held: have } };
-        }
         // The name is settled now, not when the upload began: somebody may
         // have created the file while it was arriving.
         let finalName = m.name, target = path.join(entry.dir, finalName);

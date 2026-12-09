@@ -1146,3 +1146,58 @@ test('refused delete, rename and mkdir never put an upload id in the activity lo
   for (const x of [id, id2, id3]) assert.ok(!log.includes(x), 'id in the log');
   assert.ok(!s.output().includes(id));
 });
+
+test('a part whose size no longer matches is never sent to the scanner', async () => {
+  const s = await start();
+  const ic = await recordingIcap();
+  await scanner(s, ic.port);
+  const buf = crypto.randomBytes(300000), id = newId(), lm = 21;
+  const req = await dropAfter(s, 'short.bin', id, buf, lm, 0, 100000, { keepOpen: true });
+  const done = new Promise((r) => req.on('response', (res) => {
+    const c = []; res.on('data', (d) => c.push(d)); res.on('end', () => r({ status: res.statusCode, json: JSON.parse(Buffer.concat(c).toString()) }));
+  }));
+  for (let i = 0; i < 100 && !(fs.existsSync(partFile(s, 'short.bin', id)) && fs.statSync(partFile(s, 'short.bin', id)).size >= 100000); i++) await sleep(50);
+  fs.truncateSync(partFile(s, 'short.bin', id), 50000);       // lost its start while the body was still arriving
+  req.end(buf.subarray(100000));
+  const r = await done;
+  assert.equal(r.status, 409);
+  assert.equal(r.json.error, 'resume mismatch');
+  assert.equal(r.json.held, 250000);
+  assert.equal(ic.seen.reqmods, 0, 'a short part is not scanned');
+  assert.ok(!fs.existsSync(path.join(s.root, 'short.bin')));
+});
+
+test('a finalise that fails after a clean scan is retried without scanning again', async () => {
+  const s = await start();
+  const ic = await recordingIcap();
+  await scanner(s, ic.port);
+  fs.mkdirSync(path.join(s.root, 'target.bin'));              // mode=replace cannot rename a file onto a directory
+  const buf = crypto.randomBytes(200000), id = newId(), lm = 22;
+  const r1 = await putRaw(s, 'target.bin', id, buf, lm, { mode: 'replace' });
+  assert.equal(r1.status, 500, r1.text);
+  assert.equal(ic.seen.reqmods, 1);
+  assert.ok(fs.existsSync(partFile(s, 'target.bin', id)), 'the partial is kept');
+  fs.rmdirSync(path.join(s.root, 'target.bin'));
+  const r2 = await putRaw(s, 'target.bin', id, Buffer.alloc(0), lm, { offset: buf.length, mode: 'replace' });
+  assert.equal(r2.status, 200, r2.text);
+  assert.equal(r2.json.scan, 'clean');
+  assert.equal(ic.seen.reqmods, 1, 'scanned exactly once in total');
+  assert.equal(sha(fs.readFileSync(path.join(s.root, 'target.bin'))), sha(buf));
+});
+
+test('a clean verdict is not reused once the part changed', async () => {
+  const s = await start();
+  const ic = await recordingIcap();
+  await scanner(s, ic.port);
+  fs.mkdirSync(path.join(s.root, 'chg.bin'));
+  const buf = crypto.randomBytes(200000), id = newId(), lm = 23;
+  assert.equal((await putRaw(s, 'chg.bin', id, buf, lm, { mode: 'replace' })).status, 500);
+  fs.rmdirSync(path.join(s.root, 'chg.bin'));
+  const pf = partFile(s, 'chg.bin', id);
+  const bytes = fs.readFileSync(pf); bytes[5] ^= 0xff;        // same size, different bytes and mtime
+  await sleep(20);
+  fs.writeFileSync(pf, bytes);
+  const r = await putRaw(s, 'chg.bin', id, Buffer.alloc(0), lm, { offset: buf.length, mode: 'replace' });
+  assert.equal(r.status, 200, r.text);
+  assert.equal(ic.seen.reqmods, 2, 'changed bytes are scanned again');
+});
