@@ -717,7 +717,8 @@ async function resumable(req, res, full, name, q) {
             try {
               try {
                 const st = await fsp.statfs(await nearest(dir));
-                if (!enoughSpace(Number(st.bavail) * Number(st.bsize), size, await promisedBytes(id))) { const err = new Error('space'); err.space = true; throw err; }
+                const free = TEST_FREE_BYTES === null ? Number(st.bavail) * Number(st.bsize) : TEST_FREE_BYTES;
+                if (!enoughSpace(free, size, await promisedBytes(id))) { const err = new Error('space'); err.space = true; throw err; }
               } catch (err) { if (err.space) throw err; }
               try { await fsp.mkdir(dir, { recursive: true }); }
               catch (err) { if (err.code === 'EEXIST' || err.code === 'ENOTDIR') err.badPath = true; throw err; }
@@ -817,6 +818,13 @@ async function nearest(dir) {
 // of a request, so a slow link can send a large file. UPLOAD_IDLE_MS exists
 // only so the tests need not wait two minutes.
 const UPLOAD_IDLE_MS = Number(process.env.UPLOAD_IDLE_MS) || 120e3;
+
+// Tests only, read once at startup: PIGEONDROP_TEST_FREE_BYTES=<n> replaces the
+// free space statfs reports in the first-PUT space check, so the tests need no
+// nearly full disk. Only a plain non-negative integer counts; unset, empty or
+// anything else is inert and the real figure is used.
+const TEST_FREE_BYTES = /^\d{1,15}$/.test(process.env.PIGEONDROP_TEST_FREE_BYTES || '')
+  ? Number(process.env.PIGEONDROP_TEST_FREE_BYTES) : null;
 
 // A write that failed because the disk (or the quota) is full.
 const diskFull = (err) => !!err && (err.code === 'ENOSPC' || err.code === 'EDQUOT');

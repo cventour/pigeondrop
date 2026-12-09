@@ -1055,6 +1055,56 @@ test('a long scan after the last byte is not cut by the idle limit', async () =>
   assert.equal(sha(fs.readFileSync(path.join(s.root, 'scan.bin'))), sha(buf));
 });
 
+// --- free space counts what open uploads still owe -------------------------
+
+test('the free-space check counts the bytes promised to open uploads', async () => {
+  const s = await start({ PIGEONDROP_TEST_FREE_BYTES: String(10 * MB) });
+  const big = crypto.randomBytes(8 * MB), lm = 1700000000000;
+  const idA = newId(), idB = newId();
+  // A: 8 MB declared, 1 MB sent, then dropped. 10 MB free fits it.
+  await dropAfter(s, 'a.bin', idA, big, lm, 0, 1 * MB);
+  const hA = await held(s, 'a.bin', idA, big.length, lm);
+  assert.ok(hA > 0 && hA < big.length, `held ${hA}`);
+  // B: another 8 MB. A still owes about 7 MB, so 8 + 7 > 10: refused.
+  const rB = await putRaw(s, 'b.bin', idB, big, lm);
+  assert.equal(rB.status, 507, rB.text);
+  assert.deepEqual(rB.json, { error: 'not enough free disk space' });
+  assert.deepEqual(leftovers(s).filter((n) => n.startsWith('b.bin')), []);
+  assert.ok(!JSON.stringify(s.lines()).includes(idB) && !s.output().includes(idB), 'no id in log or console');
+  // A finishes and owes nothing: B is accepted.
+  const rA = await putRaw(s, 'a.bin', idA, big.subarray(hA), lm, { offset: hA });
+  assert.equal(rA.status, 200, rA.text);
+  const rB2 = await putRaw(s, 'b.bin', idB, big, lm);
+  assert.equal(rB2.status, 200, rB2.text);
+  assert.equal(sha(fs.readFileSync(path.join(s.root, 'b.bin'))), sha(big));
+});
+
+test('an upload does not count its own size twice, and a partial holding all its bytes owes nothing', async () => {
+  // exactly as much free as the file: fits once, not counted against itself
+  const s = await start({ PIGEONDROP_TEST_FREE_BYTES: String(8 * MB) });
+  const big = crypto.randomBytes(8 * MB), lm = 1700000000000;
+  const id = newId();
+  await dropAfter(s, 'self.bin', id, big, lm, 0, 1 * MB);
+  const h = await held(s, 'self.bin', id, big.length, lm);
+  assert.ok(h > 0 && h < big.length, `held ${h}`);
+  // a resume of the same upload is not a new admission and is never refused
+  const r = await putRaw(s, 'self.bin', id, big.subarray(h), lm, { offset: h });
+  assert.equal(r.status, 200, r.text);
+
+  // a complete but unfinished partial (its scan is slow) owes nothing
+  const ic = await recordingIcap(1500);
+  const s2 = await start({ PIGEONDROP_TEST_FREE_BYTES: String(10 * MB) });
+  await scanner(s2, ic.port);
+  const one = crypto.randomBytes(8 * MB), small = crypto.randomBytes(3 * MB), id1 = newId(), id2 = newId();
+  const first = putRaw(s2, 'slow.bin', id1, one, lm);
+  for (let i = 0; i < 100 && ic.seen.reqmods === 0; i++) await sleep(50);
+  assert.equal(ic.seen.reqmods, 1, 'the first upload is in its scan, every byte held');
+  // 3 + 8 would not fit in 10 MB if the held 8 MB were still counted as owed
+  const r2 = await putRaw(s2, 'small.bin', id2, small, lm);
+  assert.equal(r2.status, 200, r2.text);
+  assert.equal((await first).status, 200);
+});
+
 // --- disk full while writing -------------------------------------------------
 
 test('disk full during a resumable upload answers 507, keeps the partial, and resumes once space is back', async () => {
