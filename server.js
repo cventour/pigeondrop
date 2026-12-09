@@ -20,7 +20,7 @@ import { once } from 'node:events';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { settingsDiff } from './settings-diff.js';
-import { parseUploadQuery, partName, sidecarName, isPartialName, nameTooLong, writeSidecar, scanPartials, sweepPartials, pickEvictable } from './resume.js';
+import { parseUploadQuery, partName, sidecarName, isPartialName, nameTooLong, writeSidecar, scanPartials, sweepPartials, pickEvictable, outstandingBytes, enoughSpace } from './resume.js';
 
 // Resolved, because safe() compares against this string: a relative
 // REPO_ROOT would never match an absolute resolved path, and every
@@ -600,6 +600,19 @@ async function evictIdle(tried) {
   }
 }
 
+// Bytes the other open partials are still owed: each one's sidecar size less
+// what its .part holds right now (one stat per partial, at most PARTIAL_MAX).
+// A scan in progress already has every byte; a .part not created yet holds 0.
+async function promisedBytes(selfId) {
+  const items = await Promise.all([...partials.values()].filter((o) => o.id !== selfId).map(async (o) => {
+    const size = o.meta.size;
+    if (finishing.has(o.id)) return { size, held: size };
+    try { return { size, held: (await fsp.stat(o.part)).size }; }
+    catch { return { size, held: 0 }; }
+  }));
+  return outstandingBytes(items);
+}
+
 async function withLock(id, fn) {
   const prev = locks.get(id) || Promise.resolve();
   let release;
@@ -688,7 +701,7 @@ async function resumable(req, res, full, name, q) {
             try {
               try {
                 const st = await fsp.statfs(await nearest(dir));
-                if (Number(st.bavail) * Number(st.bsize) < size) { const err = new Error('space'); err.space = true; throw err; }
+                if (!enoughSpace(Number(st.bavail) * Number(st.bsize), size, await promisedBytes(id))) { const err = new Error('space'); err.space = true; throw err; }
               } catch (err) { if (err.space) throw err; }
               try { await fsp.mkdir(dir, { recursive: true }); }
               catch (err) { if (err.code === 'EEXIST' || err.code === 'ENOTDIR') err.badPath = true; throw err; }

@@ -147,3 +147,11 @@ export function pickEvictable(registry, now, minIdleMs, isBusy = () => false, sk
   }
   return best;
 }
+
+// Bytes the other open partials still expect: sum of (size - held) for each.
+// `items` is [{ size, held }]; a partial that holds more than its size owes nothing.
+export const outstandingBytes = (items) =>
+  items.reduce((sum, { size, held }) => sum + Math.max(0, size - held), 0);
+
+// Room for this upload on top of what the others have been promised.
+export const enoughSpace = (freeBytes, size, outstanding = 0) => freeBytes >= size + outstanding;

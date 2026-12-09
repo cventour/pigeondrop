@@ -10,7 +10,7 @@ import crypto from 'node:crypto';
 import {
   parseUploadQuery, partName, sidecarName, isPartialName, nameTooLong,
   validateSidecar, readSidecar, writeSidecar, scanPartials, sweepPartials,
-  PART_SUFFIX_MAX, pickEvictable,
+  PART_SUFFIX_MAX, pickEvictable, outstandingBytes, enoughSpace,
 } from '../resume.js';
 
 const ID = '0123456789abcdef0123456789abcdef';
@@ -382,4 +382,21 @@ test('pickEvictable takes the oldest idle entry, skipping busy, recent and skipp
   assert.equal(pickEvictable(reg, now, MIN5, () => false, new Set(['b'])).id, 'a');
   assert.equal(pickEvictable(reg, now, MIN5, (id) => id !== 'c'), null);
   assert.equal(pickEvictable(new Map(), now, MIN5), null);
+});
+
+test('outstandingBytes sums what the other partials still owe, never below zero', () => {
+  assert.equal(outstandingBytes([]), 0);
+  assert.equal(outstandingBytes([{ size: 100, held: 40 }, { size: 50, held: 0 }]), 110);
+  assert.equal(outstandingBytes([{ size: 100, held: 100 }, { size: 10, held: 20 }]), 0);
+});
+
+test('enoughSpace: room, no room because of promised bytes, and exactly equal', () => {
+  assert.equal(enoughSpace(1000, 400, 500), true);
+  assert.equal(enoughSpace(1000, 400, 700), false);
+  assert.equal(enoughSpace(900, 400, 500), true);     // exactly equal fits
+  assert.equal(enoughSpace(899, 400, 500), false);
+  assert.equal(enoughSpace(400, 400), true);
+  // five 4 GB partials against 5 GB free: the second is already too much
+  const GB = 1024 ** 3;
+  assert.equal(enoughSpace(5 * GB, 4 * GB, outstandingBytes([{ size: 4 * GB, held: 0 }])), false);
 });
