@@ -52,7 +52,8 @@ export function validateSidecar(o) {
   if (o.v !== 1) return null;
   if (typeof o.id !== 'string' || !ID_RE.test(o.id)) return null;
   const p = o.path;
-  if (typeof p !== 'string' || !p.startsWith('/') || p.includes('\0') || p.split('/').includes('..')) return null;
+  if (typeof p !== 'string' || !p.startsWith('/') || p.includes('\0') || p.split('/').includes('..')
+      || path.posix.normalize(p) !== p || p.includes('//') || p.endsWith('/')) return null;
   if (typeof o.name !== 'string' || !o.name || o.name !== path.posix.basename(p)) return null;
   for (const k of ['size', 'lastModified', 'created', 'lastActivity', 'resumes']) if (!isUint(o[k])) return null;
   if (o.mode !== null && o.mode !== 'keep' && o.mode !== 'replace') return null;
@@ -92,7 +93,11 @@ export async function scanPartials(root, now, ttlMs) {
   const registry = new Map(), removed = new Set();
   const kept = new Set();            // .part files that belong to a registered upload; the rest are orphans
   const parts = [];
-  const drop = async (dir, name) => { await rm(path.join(dir, name)); removed.add(label(path.relative(root, path.join(dir, name)))); };
+  // An undeletable file is skipped, not fatal: startup must go on without it.
+  const drop = async (dir, name) => {
+    try { await rm(path.join(dir, name)); } catch { return; }
+    removed.add(label(path.relative(root, path.join(dir, name))));
+  };
 
   for await (const { dir, name } of walk(root)) {
     if (/\.part\.json\.tmp$/.test(name)) { await drop(dir, name); continue; }
@@ -107,6 +112,7 @@ export async function scanPartials(root, now, ttlMs) {
     const hasPart = own && await fsp.lstat(part).then((s) => s.isFile(), () => false);
     if (!hasPart || now - meta.lastActivity > ttlMs || registry.has(meta.id)) { await drop(dir, name); continue; }
     kept.add(part);
+    meta.lastActivity = Math.min(meta.lastActivity, now);   // a future stamp must not pin it forever
     registry.set(meta.id, { id: meta.id, dir, name: meta.name, part, json: path.join(dir, name), meta });
   }
   for (const { dir, name } of parts) if (!kept.has(path.join(dir, name))) await drop(dir, name);
@@ -116,8 +122,8 @@ export async function scanPartials(root, now, ttlMs) {
 export async function sweepPartials(registry, now, ttlMs, isBusy = () => false) {
   const removed = [];
   for (const [id, e] of [...registry]) {
-    if (now - e.meta.lastActivity <= ttlMs || isBusy(id)) continue;
-    await rm(e.part); await rm(e.json);
+    if (now - Math.min(e.meta.lastActivity, now) <= ttlMs || isBusy(id)) continue;
+    try { await rm(e.part); await rm(e.json); } catch { continue; }   // keep it registered, retry next sweep
     registry.delete(id);
     removed.push(path.posix.join(e.meta.path));
   }

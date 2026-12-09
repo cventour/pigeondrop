@@ -111,6 +111,9 @@ test('validateSidecar accepts a good one and rejects each bad field', () => {
   }
   for (const v of [null, undefined, 'x', 5, [], true]) assert.equal(validateSidecar(v), null);
   assert.equal(validateSidecar({ ...good(), path: '/a/b/c.iso', name: 'a.iso' }), null);
+  for (const p of ['/a/./a.iso', '//a/a.iso', '/a//a.iso', '/a.iso/', '/a/b/../a.iso', '/./a.iso']) {
+    assert.equal(validateSidecar({ ...good(), path: p, name: 'a.iso' }), null, p);
+  }
   assert.deepEqual(validateSidecar({ ...good(), extra: 1 }), good());
 });
 
@@ -220,4 +223,49 @@ test('scanPartials does not follow symlinks', async () => {
   assert.equal(registry.size, 0);
   assert.equal(fs.existsSync(path.join(outside, 'x.part')), true);
   fs.rmSync(root, { recursive: true }); fs.rmSync(outside, { recursive: true });
+});
+
+test('scanPartials survives a file it cannot delete', { skip: process.getuid?.() === 0 }, async () => {
+  const root = tmp(), now = 1_800_000_000_000, locked = path.join(root, 'locked');
+  fs.mkdirSync(locked);
+  fs.writeFileSync(path.join(locked, 'stuck.part'), 'x');
+  fs.writeFileSync(path.join(root, 'gone.part'), 'x');
+  seedPair(root, 'keep.iso', ID, { lastActivity: now - HOUR });
+  fs.chmodSync(locked, 0o500);
+  try {
+    const { registry, removed } = await scanPartials(root, now, TTL);
+    assert.deepEqual([...registry.keys()], [ID]);
+    assert.deepEqual(removed, ['/gone.part']);
+    assert.equal(fs.existsSync(path.join(locked, 'stuck.part')), true);
+  } finally { fs.chmodSync(locked, 0o700); fs.rmSync(root, { recursive: true }); }
+});
+
+test('sweepPartials keeps an entry it cannot delete and carries on', { skip: process.getuid?.() === 0 }, async () => {
+  const root = tmp(), now = 1_800_000_000_000, locked = path.join(root, 'locked');
+  const old = { lastActivity: now - 25 * HOUR };
+  const a = seedPair(root, 'locked/a.bin', ID, old), b = seedPair(root, 'b.bin', ID2, old);
+  const entry = (rel, m) => { const dir = path.join(root, path.dirname(rel)), name = path.basename(rel);
+    return { id: m.id, dir, name, part: path.join(dir, partName(name, m.id)), json: path.join(dir, sidecarName(name, m.id)), meta: m }; };
+  const registry = new Map([[ID, entry('locked/a.bin', a)], [ID2, entry('b.bin', b)]]);
+  fs.chmodSync(locked, 0o500);
+  try {
+    assert.deepEqual(await sweepPartials(registry, now, TTL), ['/b.bin']);
+    assert.deepEqual([...registry.keys()], [ID]);
+  } finally { fs.chmodSync(locked, 0o700); fs.rmSync(root, { recursive: true }); }
+});
+
+test('a lastActivity in the future cannot pin an upload forever', async () => {
+  const root = tmp(), now = 1_800_000_000_000;
+  seedPair(root, 'f.bin', ID, { lastActivity: now + 100 * HOUR });
+  const { registry } = await scanPartials(root, now, TTL);
+  assert.equal(registry.get(ID).meta.lastActivity, now);
+  assert.deepEqual(await sweepPartials(registry, now + TTL, TTL), []);
+  assert.deepEqual(await sweepPartials(registry, now + TTL + 1, TTL), ['/f.bin']);
+  const e = { id: ID2, dir: root, name: 'g.bin', part: path.join(root, 'g.part'), json: path.join(root, 'g.json'),
+              meta: { ...good(), lastActivity: now + 100 * HOUR } };
+  const reg2 = new Map([[ID2, e]]);
+  // a future stamp counts as 'now' in a sweep: not expired yet, and never ahead of the clock
+  assert.deepEqual(await sweepPartials(reg2, now, TTL), []);
+  assert.equal(reg2.size, 1);
+  fs.rmSync(root, { recursive: true });
 });
