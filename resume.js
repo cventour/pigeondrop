@@ -119,11 +119,15 @@ export async function scanPartials(root, now, ttlMs) {
   return { registry, removed: [...removed] };
 }
 
-export async function sweepPartials(registry, now, ttlMs, isBusy = () => false) {
+// `remove(entry)` does the deleting (default: unlink both files). The server
+// passes one that takes the upload's lock and re-checks; it answers false to
+// skip an entry that became busy, and throws to keep it for the next sweep.
+const rmBoth = async (e) => { await rm(e.part); await rm(e.json); return true; };
+export async function sweepPartials(registry, now, ttlMs, isBusy = () => false, remove = rmBoth) {
   const removed = [];
   for (const [id, e] of [...registry]) {
     if (now - Math.min(e.meta.lastActivity, now) <= ttlMs || isBusy(id)) continue;
-    try { await rm(e.part); await rm(e.json); } catch { continue; }   // keep it registered, retry next sweep
+    try { if (!(await remove(e))) continue; } catch { continue; }   // keep it registered, retry next sweep
     registry.delete(id);
     removed.push(path.posix.join(e.meta.path));
   }

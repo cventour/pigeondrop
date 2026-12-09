@@ -807,6 +807,20 @@ function finalise(entry, req) {
       }
 
       if (!out) {
+        // Never publish a file that is not the size that was promised: the
+        // part may have lost its start or its tail since the last request.
+        let have;
+        try { have = (await fsp.stat(entry.part)).size; }
+        catch (err) {
+          if (err.code !== 'ENOENT') throw err;
+          await dropEntry(entry, { part: false });
+          return { status: 404, body: { error: 'unknown upload' } };
+        }
+        if (have !== m.size) {
+          m.state = 'open';
+          await saveMeta(entry).catch(() => {});
+          return { status: 409, body: { error: 'resume mismatch', held: have } };
+        }
         // The name is settled now, not when the upload began: somebody may
         // have created the file while it was arriving.
         let finalName = m.name, target = path.join(entry.dir, finalName);
@@ -992,6 +1006,7 @@ async function zip(req, res, rels, filename) {
   for (const rel of rels) {
     const full = safe(rel);
     if (!full || full === ROOT) return json(res, 400, { error: 'bad path' });
+    if (isPartialName(path.basename(full))) continue;
     asked.push(relPath(full));
     await collect(full, path.basename(full), items);
   }
@@ -1313,7 +1328,17 @@ try {
 // process alive, so SIGTERM/SIGINT draining is unaffected.
 const SWEEP_MS = Number(process.env.PARTIAL_SWEEP_MS) || 15 * 60e3;
 setInterval(() => {
-  sweepPartials(partials, Date.now(), PARTIAL_TTL_MS, (id) => active.has(id) || finishing.has(id))
+  const busy = (id) => active.has(id) || finishing.has(id);
+  // Removal happens under the upload's lock, after looking again: a resume
+  // that arrived since the candidate was picked wins, and the registry entry
+  // goes first (dropEntry) so nobody finds a half-removed upload.
+  const remove = (e) => withLock(e.id, async () => {
+    const now = Date.now();
+    if (partials.get(e.id) !== e || busy(e.id) || now - Math.min(e.meta.lastActivity, now) <= PARTIAL_TTL_MS) return false;
+    try { await dropEntry(e); } catch (err) { partials.set(e.id, e); throw err; }
+    return true;
+  });
+  sweepPartials(partials, Date.now(), PARTIAL_TTL_MS, busy, remove)
     .then((gone) => { for (const f of gone) console.log(`removed expired partial upload: ${f}`); })
     .catch(() => {});
 }, SWEEP_MS).unref();

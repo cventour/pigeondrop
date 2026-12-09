@@ -676,17 +676,84 @@ test('partials are hidden from list, zip, download, delete, rename, exists and m
   assert.equal((await putRaw(s, 'sub/x.bin', id, buf.subarray(h), 1, { offset: h })).status, 200);
 });
 
-test('a refused extra partial is logged with its reason, and a finished one frees a slot', async () => {
-  const s = await start({ PARTIAL_UPLOADS_MAX: '1' });
-  const buf = crypto.randomBytes(300000), a = newId(), b = newId();
-  await dropAfter(s, 'a.bin', a, buf, 1, 0, 100000);
-  await held(s, 'a.bin', a, buf.length, 1);
-  const r = await raw(s, 'PUT', `/api/upload/b.bin${query(b, buf.length, 1)}`, { body: buf });
+test('a refused third partial is logged with its reason, and a finished one frees a slot', async () => {
+  const s = await start({ PARTIAL_UPLOADS_MAX: '2' });
+  const buf = crypto.randomBytes(300000), ids = [newId(), newId(), newId()];
+  for (const id of ids.slice(0, 2)) { await dropAfter(s, 'a.bin', id, buf, 1, 0, 100000); await held(s, 'a.bin', id, buf.length, 1); }
+  const r = await raw(s, 'PUT', `/api/upload/c.bin${query(ids[2], buf.length, 1)}`, { body: buf });
   assert.equal(r.status, 429);
   const rej = s.lines().filter((l) => l.action === 'upload' && l.result === 'rejected');
   assert.equal(rej.at(-1).reason, 'too many partial uploads');
   assert.doesNotMatch(JSON.stringify(s.lines()), /[0-9a-f]{32}/i);
-  const h = await held(s, 'a.bin', a, buf.length, 1);
-  assert.equal((await putRaw(s, 'a.bin', a, buf.subarray(h), 1, { offset: h })).status, 200);
+  const h = await held(s, 'a.bin', ids[0], buf.length, 1);
+  assert.equal((await putRaw(s, 'a.bin', ids[0], buf.subarray(h), 1, { offset: h })).status, 200);
+  assert.equal((await raw(s, 'PUT', `/api/upload/c.bin${query(ids[2], buf.length, 1)}`, { body: buf })).status, 200);
+});
+
+test('a sweep frees a slot under the cap', async () => {
+  const s = await start({ PARTIAL_UPLOADS_MAX: '1', PARTIAL_TTL_HOURS: '0.0004', PARTIAL_SWEEP_MS: '250' });
+  const buf = crypto.randomBytes(300000), a = newId(), b = newId();
+  await dropAfter(s, 'a.bin', a, buf, 1, 0, 100000);
+  await held(s, 'a.bin', a, buf.length, 1);
+  for (let i = 0; i < 60 && leftovers(s).length; i++) await sleep(100);
+  assert.deepEqual(leftovers(s), []);
   assert.equal((await raw(s, 'PUT', `/api/upload/b.bin${query(b, buf.length, 1)}`, { body: buf })).status, 200);
+});
+
+test('zip never includes a partial, even when it is named directly', async () => {
+  const s = await start();
+  const buf = crypto.randomBytes(300000), id = newId();
+  fs.mkdirSync(path.join(s.root, 'foo.part'));
+  fs.writeFileSync(path.join(s.root, 'foo.part', 'inner.txt'), 'inner');
+  fs.writeFileSync(path.join(s.root, 'old.part'), 'debris');
+  fs.writeFileSync(path.join(s.root, 'x.PART'), 'debris');
+  fs.writeFileSync(path.join(s.root, 'ok.txt'), 'ok');
+  await dropAfter(s, 'x.bin', id, buf, 1, 0, 100000);
+  await held(s, 'x.bin', id, buf.length, 1);
+  const zip = (...paths) => s.call('/api/zip', { method: 'POST', body: new URLSearchParams([...paths.map((p) => ['path', p]), ['dir', '/']]),
+    headers: { 'content-type': 'application/x-www-form-urlencoded' } });
+  for (const p of ['/old.part', '/x.PART', '/foo.part', `/x.bin.${id}.part`, `/x.bin.${id}.part.json`]) {
+    const r = await zip(p);
+    assert.equal(r.status, 404, p);
+    assert.deepEqual(await r.json(), { error: 'nothing to download' });
+  }
+  const r = await zip('/old.part', '/ok.txt');
+  assert.equal(r.status, 200);
+  const zb = Buffer.from(await r.arrayBuffer());
+  assert.ok(zb.includes('ok.txt') && !zb.includes('old.part') && !zb.includes('inner'));
+});
+
+test('finalising refuses to rename a part whose size no longer matches', async () => {
+  const s = await start();
+  const ic = await recordingIcap(1200);
+  await scanner(s, ic.port);
+  const buf = crypto.randomBytes(300000), id = newId();
+  const pending = putRaw(s, 'g.bin', id, buf, 1);
+  for (let i = 0; i < 100 && !ic.seen.reqmods; i++) await sleep(50);
+  assert.equal(ic.seen.reqmods, 1);
+  fs.truncateSync(partFile(s, 'g.bin', id), 1000);          // lost its tail while the scan ran
+  const r = await pending;
+  assert.equal(r.status, 409, r.text);
+  assert.equal(r.json.error, 'resume mismatch');
+  assert.equal(r.json.held, 1000);
+  assert.ok(!fs.existsSync(path.join(s.root, 'g.bin')));
+  assert.equal(await held(s, 'g.bin', id, buf.length, 1), 1000);   // kept, and can be resumed
+  assert.doesNotMatch(r.text, /[0-9a-f]{32}/);
+});
+
+test('a sweep that races a resume never loses the start of the file', async () => {
+  const s = await start({ PARTIAL_TTL_HOURS: '0.0004', PARTIAL_SWEEP_MS: '40' });
+  const buf = crypto.randomBytes(600000), id = newId();
+  await dropAfter(s, 'race.bin', id, buf, 1, 0, 200000);
+  let bad = 0;
+  for (let i = 0; i < 25; i++) {
+    const h = await head(s, 'race.bin', id, buf.length, 1);
+    if (h.status !== 200) break;                 // swept: gone entirely, which is fine
+    const off = Number(h.headers['x-upload-offset']);
+    const r = await putRaw(s, 'race.bin', id, buf.subarray(off), 1, { offset: off });
+    if (r.status === 200 && sha(fs.readFileSync(path.join(s.root, 'race.bin'))) !== sha(buf)) bad++;
+    if (r.status === 200) break;
+    await sleep(30);
+  }
+  assert.equal(bad, 0);
 });
