@@ -43,6 +43,21 @@ function onMismatch({ heldBefore, headStatus, headHeld, alreadyRetried }) {
   return headStatus === 200 && headHeld !== heldBefore && !alreadyRetried ? 'continue' : 'restart';
 }
 
+// The server says it has no such upload. If every byte already went, it most
+// likely finished and the answer was lost: never send the file again by
+// itself. Otherwise start over, but only once in a row (until bytes flow
+// again), so a server that keeps forgetting cannot make a loop.
+function onUnknown({ allBytesSent, restartedAlready }) {
+  if (allBytesSent) return 'check';
+  return restartedAlready ? 'stop' : 'restart';
+}
+
+// A PUT counts as a resume when it continues an upload that has started and
+// has bytes to send, wherever it picks up (offset 0 after a drop included).
+function countsAsResume({ started, bodyBytes }) {
+  return started && bodyBytes > 0;
+}
+
 function resumedText(n) {
   if (!n) return '';
   if (n === 1) return 'resumed once';

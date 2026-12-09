@@ -291,7 +291,7 @@ test('scanPartials leaves upper-case .PART files alone: only lower-case new-styl
 const rc = {};
 vm.runInNewContext(fs.readFileSync(path.join(import.meta.dirname, '..', 'public', 'resume-client.js'), 'utf8')
   + ';this.newUploadId = newUploadId; this.backoffDelay = backoffDelay; this.RETRY_GIVE_UP_MS = RETRY_GIVE_UP_MS;'
-  + 'this.classifyFailure = classifyFailure; this.onMismatch = onMismatch; this.resumedText = resumedText; this.shouldWatchStall = shouldWatchStall;', rc);
+  + 'this.classifyFailure = classifyFailure; this.onMismatch = onMismatch; this.resumedText = resumedText; this.shouldWatchStall = shouldWatchStall; this.onUnknown = onUnknown; this.countsAsResume = countsAsResume;', rc);
 
 test('newUploadId: 32 lowercase hex from 16 bytes of the given source', () => {
   let asked = 0;
@@ -351,4 +351,20 @@ test('shouldWatchStall: only a request that has bytes to send can stall', () => 
   assert.equal(rc.shouldWatchStall(1), true);
   assert.equal(rc.shouldWatchStall(10 * 1024 * 1024), true);
   assert.equal(rc.shouldWatchStall(0), false);
+});
+
+test('onUnknown: never re-send a file whose bytes all went; restart at most once in a row', () => {
+  const u = (o) => rc.onUnknown(o);
+  assert.equal(u({ allBytesSent: true, restartedAlready: false }), 'check');
+  assert.equal(u({ allBytesSent: true, restartedAlready: true }), 'check');
+  assert.equal(u({ allBytesSent: false, restartedAlready: false }), 'restart');
+  assert.equal(u({ allBytesSent: false, restartedAlready: true }), 'stop');
+});
+
+test('countsAsResume: every continuation with bytes, including from offset 0; never the first PUT or an empty one', () => {
+  const c = (o) => rc.countsAsResume(o);
+  assert.equal(c({ started: true, bodyBytes: 10 }), true);
+  assert.equal(c({ started: false, bodyBytes: 10 }), false);
+  assert.equal(c({ started: true, bodyBytes: 0 }), false);
+  assert.equal(c({ started: false, bodyBytes: 0 }), false);
 });

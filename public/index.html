@@ -1038,7 +1038,7 @@ function upload(file, card, mode) {
 
   const st = {
     id: newUploadId((a) => crypto.getRandomValues(a)),
-    held: 0, resumes: 0, started: false, allSent: false, mismatchRetried: false,
+    held: 0, resumes: 0, started: false, allSent: false, mismatchRetried: false, restarted: false,
     failingSince: null, attempt: 0, timer: null, tick: null, stall: null, xhr: null,
     resumedAt: null, loaded: 0, why: '', finish: null, resumeNow: null,
   };
@@ -1086,11 +1086,23 @@ function upload(file, card, mode) {
 
   // Throw away what the server holds (as far as we can tell) and begin again.
   const restartFresh = (why) => {
+    // One restart in a row; bytes flowing again clear it. Otherwise stop here.
+    if (st.restarted) { stop('the server keeps forgetting this upload'); return; }
+    st.restarted = true;
     st.id = newUploadId((a) => crypto.getRandomValues(a));
     st.held = 0; st.resumes = 0; st.started = false; st.allSent = false;
     st.mismatchRetried = false; st.resumedAt = null;
     st.why = why;
     send(0);
+  };
+
+  // The server does not know this upload. Decide whether to look, start over,
+  // or give up; never send the whole file again by itself when it all went.
+  const unknownUpload = () => {
+    const v = onUnknown({ allBytesSent: st.started && (st.allSent || st.held + st.loaded >= size), restartedAlready: st.restarted });
+    if (v === 'check') { refresh(); stop('may already be saved; check the list'); }
+    else if (v === 'stop') stop('the server keeps forgetting this upload');
+    else restartFresh('the file changed; starting again');
   };
 
   // The connection is gone or the server is restarting: wait, then resume.
@@ -1138,7 +1150,7 @@ function upload(file, card, mode) {
     if (st.allSent) { send(size); return; }   // every byte went; ask for the result, not a HEAD
     const h = await headUpload(st);
     if (h.networkError || h.status >= 500) { fault('connection lost'); return; }
-    if (h.status === 404) { restartFresh('the file changed; starting again'); return; }
+    if (h.status === 404) { unknownUpload(); return; }
     if (h.status !== 200 || h.held === null || h.held > size) { stop('failed'); return; }
     st.held = h.held;
     send(h.held);
@@ -1151,7 +1163,7 @@ function upload(file, card, mode) {
       + '&lastModified=' + file.lastModified + (mode ? '&mode=' + mode : ''));
     st.started = true;
     const empty = offset >= size;          // nothing to send: only ask for the result
-    if (resuming && offset > 0 && !empty) {
+    if (countsAsResume({ started: resuming, bodyBytes: size - offset })) {
       st.resumes++;
       st.resumedAt = pctOf(offset);
     }
@@ -1168,7 +1180,7 @@ function upload(file, card, mode) {
     xhr.upload.onprogress = (e) => {
       if (st.xhr !== xhr) return;
       if (shouldWatchStall(size - offset)) armStall();
-      if (e.loaded > 0) { st.failingSince = null; st.attempt = 0; st.mismatchRetried = false; }
+      if (e.loaded > 0) { st.failingSince = null; st.attempt = 0; st.mismatchRetried = false; st.restarted = false; }
       draw(e.loaded);
     };
     // All bytes are with the server; what remains is the scanner's verdict.
@@ -1199,9 +1211,9 @@ function upload(file, card, mode) {
           send(h.held);
         } else restartFresh('the file changed; starting again');
       } else if (kind === 'unknown') {
-        restartFresh('the file changed; starting again');
+        unknownUpload();
       } else if (kind === 'retry') {
-        fault(xhr.status === 507 ? 'server disk full' : 'server unavailable');
+        fault('server unavailable');
       } else if (xhr.status === 422) {
         // A verdict, not a fault: retrying the same file cannot change it.
         stop(j.threat ? `blocked: ${j.threat}` : 'blocked by scanner', false, j.reason);
