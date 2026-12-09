@@ -293,7 +293,7 @@ vm.runInNewContext(fs.readFileSync(path.join(import.meta.dirname, '..', 'public'
   + ';this.newUploadId = newUploadId; this.backoffDelay = backoffDelay; this.RETRY_GIVE_UP_MS = RETRY_GIVE_UP_MS;'
   + 'this.classifyFailure = classifyFailure; this.onMismatch = onMismatch; this.resumedText = resumedText; this.shouldWatchStall = shouldWatchStall; this.onUnknown = onUnknown; this.countsAsResume = countsAsResume; this.retryContinues = retryContinues; this.allBytesSent = allBytesSent; this.retryReset = retryReset;'
   + 'this.RESPONSE_WAIT_MS = RESPONSE_WAIT_MS; this.responseWaitMs = responseWaitMs; this.makeResponseWatch = makeResponseWatch; this.retryWindowOver = retryWindowOver; this.stopClass = stopClass;'
-  + 'this.onAnswerTimeout = onAnswerTimeout; this.scanWaitOver = scanWaitOver; this.SCAN_GIVE_UP_MS = SCAN_GIVE_UP_MS; this.scanStopView = scanStopView; this.answerExpiry = answerExpiry; this.gaveUpView = gaveUpView;', rc);
+  + 'this.onAnswerTimeout = onAnswerTimeout; this.scanWaitOver = scanWaitOver; this.SCAN_GIVE_UP_MS = SCAN_GIVE_UP_MS; this.scanStopView = scanStopView; this.answerExpiry = answerExpiry; this.gaveUpView = gaveUpView; this.resumeProgress = resumeProgress; this.stuckStopView = stuckStopView;', rc);
 
 test('newUploadId: 32 lowercase hex from 16 bytes of the given source', () => {
   let asked = 0;
@@ -583,4 +583,46 @@ test('answerExpiry: scanning clears the failure clock and keeps its own; stale H
   assert.deepEqual({ ...r }, { action: 'silent', scanSince: null, failingSince: T, attempt: 2 });
   for (const [head, action] of [[{ status: 200, state: 'saved', held: 10 }, 'ask-again'], [{ status: 200, state: 'open', held: 4 }, 'resume'], [{ status: 404 }, 'unknown']])
     assert.equal(rc.answerExpiry({ settled: false, head, size: 10, scanSince: null, failingSince: null, attempt: 0, now }).action, action);
+});
+
+// --- a proxy that takes the body and never forwards it -----------------------
+const walk = (heads) => {
+  let lastHeld = null, stuck = 0;
+  return heads.map((held) => {
+    const r = rc.resumeProgress({ held, lastHeld, stuck });
+    lastHeld = r.lastHeld; stuck = r.stuck;
+    return r.action;
+  });
+};
+
+test('resumeProgress: the same held three times gives resume, resume, stop', () => {
+  assert.deepEqual(walk([400, 400, 400]), ['resume', 'resume', 'stop']);
+  assert.deepEqual({ ...rc.resumeProgress({ held: 400, lastHeld: null, stuck: 0 }) }, { action: 'resume', lastHeld: 400, stuck: 1 });
+});
+
+test('resumeProgress: held that grows never stops and resets the count', () => {
+  assert.deepEqual(walk([400, 700, 700, 900, 900, 1200]), ['resume', 'resume', 'resume', 'resume', 'resume', 'resume']);
+  assert.deepEqual({ ...rc.resumeProgress({ held: 700, lastHeld: 400, stuck: 2 }) }, { action: 'resume', lastHeld: 700, stuck: 0 });
+});
+
+test('resumeProgress: after stop, the Resume-now reset allows resume again', () => {
+  assert.equal(rc.resumeProgress({ held: 400, lastHeld: 400, stuck: 2 }).action, 'stop');
+  // Resume now sets stuck 0 and lastHeld null
+  assert.equal(rc.resumeProgress({ held: 400, lastHeld: null, stuck: 0 }).action, 'resume');
+});
+
+test('the stuck counter leaves keep-waiting, ask-again, unknown and silent alone', () => {
+  const ex = (head) => rc.answerExpiry({ settled: false, head, size: 1000, scanSince: null, failingSince: null, attempt: 0, now: 5 });
+  assert.equal(ex({ status: 200, state: 'scanning', held: 400 }).action, 'keep-waiting');
+  assert.equal(ex({ status: 200, state: 'saved', held: 1000 }).action, 'ask-again');
+  assert.equal(ex({ status: 200, state: 'open', held: 1000 }).action, 'ask-again');
+  assert.equal(ex({ status: 404 }).action, 'unknown');
+  assert.equal(ex({ networkError: true }).action, 'silent');
+  assert.equal(ex({ status: 200, state: 'open', held: 400 }).action, 'resume');
+});
+
+test('stuckStopView: warning style, exact text and button, not an error', () => {
+  const v = rc.stuckStopView();
+  assert.deepEqual({ ...v }, { cls: 'maybe', text: 'the server is not receiving this upload, a proxy may be holding it', button: 'Resume now' });
+  assert.notEqual(v.cls, 'err');
 });

@@ -185,3 +185,18 @@ function answerExpiry({ settled, head, size, scanSince, failingSince, attempt, n
 function gaveUpView(label) {
   return { cls: stopClass(), text: label + ' \u00b7 gave up retrying' };
 }
+
+// A resume that finds the server holding no more than the last one did is
+// stuck: a proxy may have taken the body and never passed it on. Only a HEAD
+// showing more held bytes counts as progress; bytes leaving the browser prove
+// nothing behind such a proxy. The third stuck resume in a row stops.
+const STUCK_RESUMES_LIMIT = 3;
+function resumeProgress({ held, lastHeld, stuck }) {
+  const next = lastHeld === null || held <= lastHeld ? stuck + 1 : 0;
+  return { action: next >= STUCK_RESUMES_LIMIT ? 'stop' : 'resume', lastHeld: held, stuck: next };
+}
+
+// The card for an upload the server is not receiving: a warning, not an error.
+function stuckStopView() {
+  return { cls: 'maybe', text: 'the server is not receiving this upload, a proxy may be holding it', button: 'Resume now' };
+}

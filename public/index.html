@@ -1043,7 +1043,7 @@ function upload(file, card, mode) {
   const st = {
     id: newUploadId((a) => crypto.getRandomValues(a)),
     held: 0, resumes: 0, started: false, allSent: false, mismatchRetried: false, restarted: false,
-    failingSince: null, scanSince: null, attempt: 0, timer: null, tick: null, stall: null, xhr: null,
+    failingSince: null, scanSince: null, lastResumeHeld: null, stuckResumes: 0, attempt: 0, timer: null, tick: null, stall: null, xhr: null,
     resumedAt: null, loaded: 0, why: '', finish: null, resumeNow: null,
   };
   st.url = (withOffset, offset) => base + '?id=' + st.id + '&size=' + size + '&lastModified=' + file.lastModified
@@ -1167,6 +1167,23 @@ function upload(file, card, mode) {
     end();
   };
 
+  // The server holds no more than at the last resume, three times running.
+  // Warning look, no countdown; Resume now starts the count afresh.
+  const stuckStop = () => {
+    const v = stuckStopView();
+    stopTimers();
+    card.classList.remove('lost');
+    fail(card, pct, v.text, file, false, undefined, v.cls);
+    const b = document.createElement('button');
+    b.className = 'q-retry'; b.textContent = v.button;
+    b.onclick = () => new Promise((r) => {
+      st.finish = r; st.stuckResumes = 0; st.lastResumeHeld = null; st.allSent = false;
+      clearAlerts(); resume();
+    }).then(refresh);
+    card.append(b);
+    end();
+  };
+
   // HEAD, then the empty-body PUT at offset = size, with the same id.
   const checkAgain = async () => {
     clearAlerts();
@@ -1227,7 +1244,12 @@ function upload(file, card, mode) {
         watch.arm(RESPONSE_WAIT_MS, onExpire);    // same request, no abort
       } else if (v === 'too-long') { after = scanTooLong; xhr.abort(); }
       else if (v === 'ask-again') { after = () => send(size); xhr.abort(); }
-      else if (v === 'resume') { after = () => { st.allSent = false; resume(); }; xhr.abort(); }
+      else if (v === 'resume') {
+        const p = resumeProgress({ held: h.held, lastHeld: st.lastResumeHeld, stuck: st.stuckResumes });
+        st.lastResumeHeld = p.lastHeld; st.stuckResumes = p.stuck;
+        after = p.action === 'stop' ? stuckStop : () => { st.allSent = false; resume(); };
+        xhr.abort();
+      }
       else if (v === 'unknown') { after = unknownUpload; xhr.abort(); }
       else { noAnswer = true; xhr.abort(); }      // silent: the amber retry path
     };
