@@ -81,12 +81,25 @@ const json = (res, code, body) => {
   res.end(s);
 };
 
+// BODY_IDLE_MS is only here for the tests (a short idle limit); anything else
+// than a positive number leaves the default.
+const BODY_IDLE_MS = Number(process.env.BODY_IDLE_MS) > 0 ? Number(process.env.BODY_IDLE_MS) : 30000;
+
+// The idle timer runs only while waiting for body bytes and is cleared when the
+// body ends (or fails), so a slow answer afterwards is never cut. Clearing
+// leaves the socket without a timer until Node's own resOnFinish gives it the
+// keep-alive timer back once the response is sent.
 async function readBody(req, limit) {
   let size = 0; const chunks = [];
-  for await (const c of req) {
-    size += c.length;
-    if (size > limit) throw new Error('body too large');
-    chunks.push(c);
+  req.setTimeout(BODY_IDLE_MS, () => req.destroy());
+  try {
+    for await (const c of req) {
+      size += c.length;
+      if (size > limit) throw new Error('body too large');
+      chunks.push(c);
+    }
+  } finally {
+    if (!req.socket?.destroyed) req.setTimeout(0);
   }
   return Buffer.concat(chunks);
 }
