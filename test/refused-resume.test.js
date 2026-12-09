@@ -167,3 +167,19 @@ test('a matching resume still streams the whole body, and the result request is 
   assert.equal(await put(s, 'z.bin', id, buf, lm, buf.length), 200);   // the result, no body
   assert.equal(drained(s).length, 0);
 });
+
+test('a JSON or zip body over the limit is a 413, not a 500, and the client reads it', async () => {
+  const s = await start({ PIGEONDROP_TEST_REFUSED_STATS: '1' });
+  for (const [p, type] of [['/api/delete', 'application/json'], ['/api/zip', 'application/x-www-form-urlencoded']]) {
+    const r = await stream(s, 'POST', p, p === '/api/zip' ? 20 * MB : 5 * MB, { 'content-type': type });
+    assert.equal(r.error, null, p + ': client error ' + r.error);
+    assert.equal(r.status, 413, p + ' ' + r.text);
+    assert.equal(r.json.error, 'body too large');
+  }
+  for (let i = 0; i < 60 && drained(s).length < 2; i++) await sleep(100);
+  assert.equal(drained(s).length, 2);
+  for (const n of drained(s)) assert.ok(n < 2 * MB, 'server read ' + n);
+  // the server is still fine
+  const ok = await fetch(`http://127.0.0.1:${s.port}/api/delete`, { method: 'POST', headers: { 'user-agent': UA, 'content-type': 'application/json' }, body: '{"target":"nope"}' });
+  assert.notEqual(ok.status, 500);
+});

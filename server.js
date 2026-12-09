@@ -92,12 +92,21 @@ const BODY_IDLE_MS = Number(process.env.BODY_IDLE_MS) > 0 ? Number(process.env.B
 async function readBody(req, limit) {
   let size = 0; const chunks = [];
   req.setTimeout(BODY_IDLE_MS, () => req.destroy());
+  // Read by events, not for-await: leaving a for-await loop early destroys the
+  // request and its socket, and the 413 would have nowhere to go.
   try {
-    for await (const c of req) {
-      size += c.length;
-      if (size > limit) throw new Error('body too large');
-      chunks.push(c);
-    }
+    await new Promise((resolve, reject) => {
+      const off = () => { req.off('data', onData); req.off('end', onEnd); req.off('error', onErr); req.off('close', onClose); };
+      const onData = (c) => {
+        size += c.length;
+        if (size > limit) { off(); req.pause(); return reject(Object.assign(new Error('body too large'), { status: 413 })); }
+        chunks.push(c);
+      };
+      const onEnd = () => { off(); resolve(); };
+      const onErr = (e) => { off(); reject(e); };
+      const onClose = () => { off(); if (req.complete) resolve(); else reject(new Error('connection closed')); };
+      req.on('data', onData); req.once('end', onEnd); req.once('error', onErr); req.once('close', onClose);
+    });
   } finally {
     if (!req.socket?.destroyed) req.setTimeout(0);
   }
@@ -1557,6 +1566,10 @@ const server = http.createServer(async (req, res) => {
     // Validation and bad-JSON refusals on the state-changing routes.
     const attempted = { '/api/settings': req.method === 'PUT' && 'settings', '/api/delete': 'delete',
       '/api/rename': 'rename', '/api/mkdir': 'mkdir' }[p];
+    if (code === 413 && !res.headersSent) {
+      logActivity(req, attempted || (p === '/api/zip' ? 'zip' : 'request'), { result: 'rejected', reason: 'body too large' });
+      return replyAndClose(req, res, 413, { error: 'body too large' });
+    }
     if (code < 500 && attempted && !res.headersSent) {
       return refuse(req, res, attempted, code, String(err.message || err));
     }
