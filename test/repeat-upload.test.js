@@ -146,14 +146,20 @@ const query = (id, size, lm, extra = '') => `?id=${id}&size=${size}&lastModified
 const head = (s, name, id, size, lm) => fetch(`http://127.0.0.1:${s.port}/api/upload/${name}${query(id, size, lm)}`, { method: 'HEAD', headers: { 'user-agent': UA } });
 const drained = (s) => [...s.stderr().matchAll(/refused-read (\d+)/g)].map((m) => Number(m[1]));
 
-// Sends a whole upload on a raw socket and closes it without reading the answer.
+// Sends a whole upload on a raw socket and never reads the answer. The socket
+// stays open until the caller drops it (after the server has saved the upload):
+// a client that closes (FIN or reset) before the server has read the last bytes
+// makes Node's HTTP server drop the body it has not consumed yet, so the server
+// then rightly keeps a partial and waits for a resume. That is a different
+// scenario; here the answer is lost after the server has the whole body.
 function sendAndHangUp(s, name, id, buf, lm) {
-  return new Promise((resolve) => {
-    const sock = net.connect(s.port, '127.0.0.1');
-    sock.on('error', () => {});
-    sock.write(`PUT /api/upload/${name}${query(id, buf.length, lm)} HTTP/1.1\r\nhost: x\r\nuser-agent: ${UA}\r\ncontent-length: ${buf.length}\r\n\r\n`);
-    sock.write(buf, () => { sock.destroy(); resolve(); });
-  });
+  const sock = net.connect(s.port, '127.0.0.1');
+  sock.on('error', () => {});
+  sock.on('data', () => {});          // the answer is never read
+  setTimeout(() => sock.destroy(), 30000).unref();
+  sock.write(`PUT /api/upload/${name}${query(id, buf.length, lm)} HTTP/1.1\r\nhost: x\r\nuser-agent: ${UA}\r\ncontent-length: ${buf.length}\r\n\r\n`);
+  sock.write(buf);
+  return sock;
 }
 async function until(fn, label) {
   for (let i = 0; i < 100; i++) { const v = await fn(); if (v) return v; await sleep(100); }
@@ -165,9 +171,11 @@ async function lost(env, delay = 200, reply) {
   const ic = await recordingIcap(delay, reply);
   await scanner(s, ic.port);
   const buf = crypto.randomBytes(300 * 1024), id = newId(), lm = 77;
-  await sendAndHangUp(s, 'a.bin', id, buf, lm);
-  await until(async () => (await head(s, 'a.bin', id, buf.length, lm)).headers.get('x-upload-offset') === String(buf.length) && ic.seen.reqmods === 1, 'finished');
-  await sleep(150);   // the result is stored a moment before the partial goes
+  const sock = sendAndHangUp(s, 'a.bin', id, buf, lm);
+  // The server's own word that the result is stored (any status), not a guess from timing.
+  try { await until(async () => (await head(s, 'a.bin', id, buf.length, lm)).headers.get('x-upload-state') === 'saved', 'finished'); }
+  catch (e) { const h = await head(s, 'a.bin', id, buf.length, lm); throw new Error(e.message + ' DIAG ' + h.status + ' ' + h.headers.get('x-upload-state') + ' ' + h.headers.get('x-upload-offset') + ' reqmods=' + ic.seen.reqmods + ' files=' + fs.readdirSync(s.root) + ' out=' + s.output()); }
+  sock.destroy();     // the connection is gone and the answer with it
   return { s, ic, buf, id, lm };
 }
 const repeat = (s, name, id, size, lm, extra = '', total = size) =>
