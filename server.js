@@ -20,7 +20,7 @@ import { once } from 'node:events';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { settingsDiff } from './settings-diff.js';
-import { parseUploadQuery, partName, sidecarName, isPartialName, nameTooLong, writeSidecar } from './resume.js';
+import { parseUploadQuery, partName, sidecarName, isPartialName, nameTooLong, writeSidecar, scanPartials, sweepPartials } from './resume.js';
 
 // Resolved, because safe() compares against this string: a relative
 // REPO_ROOT would never match an absolute resolved path, and every
@@ -494,7 +494,7 @@ async function list(dir) {
   const entries = await fsp.readdir(full, { withFileTypes: true });
   const out = [];
   for (const e of entries) {
-    if (e.name.startsWith('.')) continue;
+    if (e.name.startsWith('.') || isPartialName(e.name)) continue;
     let st;
     try { st = await fsp.stat(path.join(full, e.name)); } catch { continue; }
     out.push({
@@ -826,7 +826,8 @@ function finalise(entry, req) {
         }
       }
       results.set(id, { path: m.path, size: m.size, lastModified: m.lastModified, ...out, at: Date.now() });
-      await cleanup();
+      // The result is stored; a failed cleanup must not turn it into a 500.
+      await cleanup().catch(() => {});
       return out;
     } catch {
       // Unexpected: keep the partial so a retry at offset=size runs this again.
@@ -912,6 +913,7 @@ async function upload(req, res, rel, q) {
 async function download(req, res, rel) {
   const full = safe(rel);
   if (!full) return json(res, 400, { error: 'bad path' });
+  if (isPartialName(path.basename(full))) return json(res, 404, { error: 'not found' });
   let st;
   try { st = await fsp.stat(full); } catch { return json(res, 404, { error: 'not found' }); }
   if (st.isDirectory()) return json(res, 400, { error: 'is a directory' });
@@ -976,7 +978,7 @@ async function collect(full, name, out) {
     try { entries = await fsp.readdir(full); } catch { return; }
     entries.sort((a, b) => a.localeCompare(b));
     for (const e of entries) {
-      if (e.startsWith('.') || e.endsWith('.part')) continue;
+      if (e.startsWith('.') || isPartialName(e)) continue;
       await collect(path.join(full, e), name + '/' + e, out);
     }
   } else if (st.isFile()) {
@@ -1197,7 +1199,7 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'GET' && p === '/api/exists') {
       const full = safe(url.searchParams.get('path') || '');
-      if (!full || full === ROOT) return json(res, 400, { error: 'bad path' });
+      if (!full || full === ROOT || isPartialName(path.basename(full))) return json(res, 400, { error: 'bad path' });
       return json(res, 200, { exists: fs.existsSync(full) });
     }
 
@@ -1240,7 +1242,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && p === '/api/delete') {
       const { target } = await readJson(req);
       const full = safe(target);
-      if (!full || full === ROOT) return refuse(req, res, 'delete', 400, 'bad path', { path: asked(target) });
+      if (!full || full === ROOT || isPartialName(path.basename(full))) return refuse(req, res, 'delete', 400, 'bad path', { path: asked(target) });
       const existed = fs.existsSync(full);
       await fsp.rm(full, { recursive: true, force: true });
       if (existed) logActivity(req, 'delete', { path: relPath(full) });
@@ -1251,7 +1253,8 @@ const server = http.createServer(async (req, res) => {
       const { target, name } = await readJson(req);
       const full = safe(target);
       const clean = safeName(name);
-      if (!full || full === ROOT) return refuse(req, res, 'rename', 400, 'bad path', { path: asked(target) });
+      if (!full || full === ROOT || isPartialName(path.basename(full))) return refuse(req, res, 'rename', 400, 'bad path', { path: asked(target) });
+      if (clean && isPartialName(clean)) return refuse(req, res, 'rename', 400, 'bad name', { path: relPath(full), to: asked(name) });
       if (!clean) return refuse(req, res, 'rename', 400, 'a name cannot contain / or \\', { path: relPath(full), to: asked(name) }, 'bad name');
       const dest = path.join(path.dirname(full), clean);
       if (fs.existsSync(dest)) return refuse(req, res, 'rename', 409, 'that name is taken', { path: relPath(full), to: relPath(dest) }, 'name taken');
@@ -1265,6 +1268,7 @@ const server = http.createServer(async (req, res) => {
       const base = safe(dir || '/');
       const clean = safeName(name);
       if (!base) return refuse(req, res, 'mkdir', 400, 'bad path', { path: asked(dir) });
+      if (clean && isPartialName(clean)) return refuse(req, res, 'mkdir', 400, 'bad name', { path: relPath(base), to: asked(name) });
       if (!clean) return refuse(req, res, 'mkdir', 400, 'a folder name cannot contain / or \\', { path: relPath(base), to: asked(name) }, 'bad name');
       try { await fsp.mkdir(path.join(base, clean), { recursive: false }); }
       catch (err) {
@@ -1292,16 +1296,27 @@ const server = http.createServer(async (req, res) => {
 
 fs.mkdirSync(ROOT, { recursive: true });
 
-// A .part file can only be an upload that did not finish, and nothing is in
-// flight at startup, so anything here is debris from a previous run.
+// Unfinished uploads from a previous run: valid, unexpired ones are kept (the
+// client may resume them); everything else that looks like a partial is
+// debris. This finishes before the server listens. Console lines name the
+// file only: the upload id is a secret and never printed.
 try {
-  for (const f of fs.readdirSync(ROOT, { recursive: true })) {
-    if (typeof f === 'string' && f.endsWith('.part')) {
-      fs.rmSync(path.join(ROOT, f), { force: true });
-      console.log(`removed stale partial upload: ${f}`);
-    }
-  }
-} catch {}
+  const { registry, removed } = await scanPartials(ROOT, Date.now(), PARTIAL_TTL_MS);
+  for (const [id, e] of registry) partials.set(id, { ...e, ready: Promise.resolve() });
+  for (const f of removed) console.log(`removed stale partial upload: ${f}`);
+} catch {
+  console.log('could not scan for unfinished uploads; starting with none');
+}
+
+// Expired partials are removed every 15 minutes. PARTIAL_SWEEP_MS exists only
+// so the tests need not wait that long. unref(): the timer never keeps the
+// process alive, so SIGTERM/SIGINT draining is unaffected.
+const SWEEP_MS = Number(process.env.PARTIAL_SWEEP_MS) || 15 * 60e3;
+setInterval(() => {
+  sweepPartials(partials, Date.now(), PARTIAL_TTL_MS, (id) => active.has(id) || finishing.has(id))
+    .then((gone) => { for (const f of gone) console.log(`removed expired partial upload: ${f}`); })
+    .catch(() => {});
+}, SWEEP_MS).unref();
 
 server.listen(PORT, HOST, () => {
   console.log(`${TITLE} — serving ${ROOT} on http://${HOST}:${PORT}`);

@@ -19,9 +19,9 @@ const freePort = () => new Promise((res) => {
   const s = net.createServer().listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => res(port)); });
 });
 
-async function start(env = {}) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pd-'));
-  dirs.push(dir);
+async function start(env = {}, existing = null) {
+  const dir = existing || fs.mkdtempSync(path.join(os.tmpdir(), 'pd-'));
+  if (!existing) dirs.push(dir);
   const port = await freePort();
   const proc = spawn(process.execPath, [SERVER], {
     env: { ...process.env, REPO_ROOT: path.join(dir, 'files'), SETTINGS_FILE: path.join(dir, 'state', 'settings.json'),
@@ -29,10 +29,10 @@ async function start(env = {}) {
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   procs.push(proc);
-  let err = '';
+  let err = '', out = '';
   proc.stderr.on('data', (d) => { err += d; });
   await new Promise((res, rej) => {
-    proc.stdout.on('data', (d) => { if (String(d).includes('serving')) res(); });
+    proc.stdout.on('data', (d) => { out += d; if (String(d).includes('serving')) res(); });
     proc.on('exit', () => rej(new Error('server exited: ' + err)));
   });
   fs.mkdirSync(path.join(dir, 'state'), { recursive: true });
@@ -42,7 +42,8 @@ async function start(env = {}) {
   const lines = () => fs.existsSync(logFile)
     ? fs.readFileSync(logFile, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
   const put = (p, body, q = '') => call('/api/upload' + p + q, { method: 'PUT', body });
-  return { dir, root: path.join(dir, 'files'), port, logFile, call, lines, put, proc };
+  const output = () => out + err;      // everything the server printed so far
+  return { dir, root: path.join(dir, 'files'), port, logFile, call, lines, put, proc, output };
 }
 
 // A fake ICAP server that replies at once. `reply` is the raw response head.
@@ -557,4 +558,135 @@ test('a first PUT that finds a file at its partial name leaves it alone and answ
   assert.equal(fs.readFileSync(partFile(s, 'p.bin', id), 'utf8'), 'planted');
   assert.ok(!fs.existsSync(partFile(s, 'p.bin', id) + '.json'));
   assert.ok(!r.text.includes(id));
+});
+
+// --- hiding, restarts, sweeping -----------------------------------------------
+const HOUR = 3600e3;
+const exited = (s) => new Promise((r) => (s.proc.exitCode !== null ? r(s.proc.exitCode) : s.proc.once('exit', r)));
+function seedPair(root, rel, id, over = {}, { part = 'abcde', side = true } = {}) {
+  const dir = path.join(root, path.dirname(rel)), name = path.basename(rel);
+  fs.mkdirSync(dir, { recursive: true });
+  if (part !== false) fs.writeFileSync(path.join(dir, `${name}.${id}.part`), part);
+  if (side) fs.writeFileSync(path.join(dir, `${name}.${id}.part.json`), JSON.stringify({
+    v: 1, id, path: '/' + rel, name, size: 10, lastModified: 5, created: Date.now(), lastActivity: Date.now(),
+    resumes: 0, mode: null, state: 'open', ...over }));
+}
+const post = (s, p, body) => s.call(p, { method: 'POST', body: JSON.stringify(body) });
+
+test('a partial survives a server kill and the upload finishes after the restart', async () => {
+  const s1 = await start();
+  const buf = crypto.randomBytes(2 * MB), id = newId(), lm = 42;
+  await dropAfter(s1, 'r.bin', id, buf, lm, 0, 900000);
+  const h = await held(s1, 'r.bin', id, buf.length, lm);
+  assert.ok(h > 0 && h < buf.length);
+  s1.proc.kill('SIGKILL');
+  await exited(s1);
+  const s2 = await start({}, s1.dir);
+  assert.equal(await held(s2, 'r.bin', id, buf.length, lm), h);
+  const r = await putRaw(s2, 'r.bin', id, buf.subarray(h), lm, { offset: h });
+  assert.equal(r.status, 200, r.text);
+  assert.equal(sha(fs.readFileSync(path.join(s2.root, 'r.bin'))), sha(buf));
+  assert.deepEqual(leftovers(s2), []);
+});
+
+test('startup keeps only the valid fresh pair, and prints no upload id', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pd-')); dirs.push(dir);
+  const root = path.join(dir, 'files'), fresh = newId();
+  fs.mkdirSync(root, { recursive: true });
+  fs.writeFileSync(path.join(root, 'old.part'), 'x');
+  seedPair(root, 'orphan.bin', newId(), {}, { part: false });
+  seedPair(root, 'expired.bin', newId(), { lastActivity: Date.now() - 25 * HOUR });
+  seedPair(root, 'fresh.bin', fresh);
+  const s = await start({}, dir);
+  assert.deepEqual(leftovers(s).sort(), [`fresh.bin.${fresh}.part`, `fresh.bin.${fresh}.part.json`].sort());
+  const h = await head(s, 'fresh.bin', fresh, 10, 5);
+  assert.equal(h.status, 200);
+  assert.equal(h.headers['x-upload-offset'], '5');
+  assert.match(s.output(), /removed stale partial upload: \/old\.part/);
+  assert.doesNotMatch(s.output(), /[0-9a-f]{32}/i);
+});
+
+test('the sweep removes an expired partial while running, and leaves no id in any output', async () => {
+  // Test-only knobs: a short TTL (fractions of an hour are accepted) and sweep period.
+  const s = await start({ PARTIAL_TTL_HOURS: '0.0004', PARTIAL_SWEEP_MS: '250' });
+  const buf = crypto.randomBytes(400000), id = newId();
+  await dropAfter(s, 'sw.bin', id, buf, 1, 0, 100000);
+  await held(s, 'sw.bin', id, buf.length, 1);
+  for (let i = 0; i < 60 && leftovers(s).length; i++) await sleep(100);
+  assert.deepEqual(leftovers(s), []);
+  assert.equal((await head(s, 'sw.bin', id, buf.length, 1)).status, 404);
+  assert.match(s.output(), /removed expired partial upload: \/sw\.bin/);
+  assert.doesNotMatch(s.output(), /[0-9a-f]{32}/i);
+  assert.doesNotMatch(JSON.stringify(s.lines()), /[0-9a-f]{32}/i);
+});
+
+test('SIGTERM with nothing in flight exits promptly', async () => {
+  const s = await start();
+  const t0 = Date.now();
+  s.proc.kill('SIGTERM');
+  assert.equal(await exited(s), 0);
+  assert.ok(Date.now() - t0 < 2000);
+});
+
+test('partials are hidden from list, zip, download, delete, rename, exists and mkdir', async () => {
+  const s = await start();
+  const buf = crypto.randomBytes(300000), id = newId();
+  fs.mkdirSync(path.join(s.root, 'sub'));
+  fs.writeFileSync(path.join(s.root, 'sub', 'keep.txt'), 'hi');
+  fs.writeFileSync(path.join(s.root, 'old.part'), 'debris');
+  fs.writeFileSync(path.join(s.root, 'big.PART'), 'debris');
+  fs.writeFileSync(path.join(s.root, 'ok.txt'), 'ok');
+  await dropAfter(s, 'sub/x.bin', id, buf, 1, 0, 100000);
+  await held(s, 'sub/x.bin', id, buf.length, 1);
+  const pn = `x.bin.${id}.part`, files = () => fs.readdirSync(path.join(s.root, 'sub')).sort();
+  const before = files();
+  assert.equal(before.length, 3);
+
+  const names = async (dir) => (await (await s.call('/api/list?dir=' + dir)).json()).items.map((i) => i.name);
+  assert.deepEqual(await names('/'), ['sub', 'ok.txt']);
+  assert.deepEqual(await names('/sub'), ['keep.txt']);
+
+  const z = await s.call('/api/zip', { method: 'POST', body: new URLSearchParams({ path: '/sub', dir: '/' }),
+    headers: { 'content-type': 'application/x-www-form-urlencoded' } });
+  const zb = Buffer.from(await z.arrayBuffer());
+  assert.equal(z.status, 200);
+  assert.ok(zb.includes('keep.txt'));
+  assert.ok(!zb.includes('.part') && !zb.includes('x.bin'));
+
+  for (const rel of [`/sub/${pn}`, `/sub/${pn}.json`, '/old.part', '/big.PART']) {
+    const d = await s.call('/api/download' + rel);
+    assert.equal(d.status, 404, rel);
+    assert.deepEqual(await d.json(), { error: 'not found' });
+    assert.equal((await post(s, '/api/delete', { target: rel })).status, 400, rel);
+    assert.equal((await post(s, '/api/rename', { target: rel, name: 'zzz.txt' })).status, 400, rel);
+    assert.equal((await s.call('/api/exists?path=' + encodeURIComponent(rel))).status, 400, rel);
+  }
+  for (const n of ['a.part', 'a.part.json', 'a.PART', 'a.part.json.tmp']) {
+    const r = await post(s, '/api/rename', { target: '/ok.txt', name: n });
+    assert.equal(r.status, 400, n);
+    assert.ok((await r.json()).error, n);
+  }
+  assert.equal((await post(s, '/api/mkdir', { dir: '/', name: 'd.part' })).status, 400);
+  assert.equal((await post(s, '/api/mkdir', { dir: '/', name: 'd.PART' })).status, 400);
+  assert.deepEqual(files(), before);
+  assert.ok(fs.existsSync(path.join(s.root, 'old.part')) && fs.existsSync(path.join(s.root, 'ok.txt')));
+  assert.ok(!fs.existsSync(path.join(s.root, 'd.part')) && !fs.existsSync(path.join(s.root, 'a.part')));
+  // the upload still works afterwards
+  const h = await held(s, 'sub/x.bin', id, buf.length, 1);
+  assert.equal((await putRaw(s, 'sub/x.bin', id, buf.subarray(h), 1, { offset: h })).status, 200);
+});
+
+test('a refused extra partial is logged with its reason, and a finished one frees a slot', async () => {
+  const s = await start({ PARTIAL_UPLOADS_MAX: '1' });
+  const buf = crypto.randomBytes(300000), a = newId(), b = newId();
+  await dropAfter(s, 'a.bin', a, buf, 1, 0, 100000);
+  await held(s, 'a.bin', a, buf.length, 1);
+  const r = await raw(s, 'PUT', `/api/upload/b.bin${query(b, buf.length, 1)}`, { body: buf });
+  assert.equal(r.status, 429);
+  const rej = s.lines().filter((l) => l.action === 'upload' && l.result === 'rejected');
+  assert.equal(rej.at(-1).reason, 'too many partial uploads');
+  assert.doesNotMatch(JSON.stringify(s.lines()), /[0-9a-f]{32}/i);
+  const h = await held(s, 'a.bin', a, buf.length, 1);
+  assert.equal((await putRaw(s, 'a.bin', a, buf.subarray(h), 1, { offset: h })).status, 200);
+  assert.equal((await raw(s, 'PUT', `/api/upload/b.bin${query(b, buf.length, 1)}`, { body: buf })).status, 200);
 });
