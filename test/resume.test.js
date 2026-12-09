@@ -61,8 +61,8 @@ const BLOCK = 'ICAP/1.0 200 OK\r\nX-Response-Info: Blocked\r\nX-Response-Desc: M
 const FAULT = 'ICAP/1.0 500 Server Error\r\n\r\n';
 
 // A fake ICAP server that reads the whole chunked body, records what it was
-// sent, waits `delay` ms, then answers 204 (clean).
-function recordingIcap(delay = 0) {
+// sent, waits `delay` ms, then answers 204 (clean) or the raw `reply`.
+function recordingIcap(delay = 0, reply = 'ICAP/1.0 204 No Content\r\n\r\n') {
   const seen = { reqmods: 0, sizes: [], hashes: [], declared: [] };
   const server = net.createServer((sock) => {
     sock.on('error', () => {});
@@ -92,7 +92,7 @@ function recordingIcap(delay = 0) {
       seen.declared.push(Number(/Content-Length: (\d+)/.exec(buf.subarray(0, he + 4 + off).toString('latin1'))[1]));
       buf = Buffer.alloc(0);
       counted = false;
-      setTimeout(() => sock.write('ICAP/1.0 204 No Content\r\n\r\n'), delay);
+      setTimeout(() => sock.write(reply), delay);
     });
   });
   servers.push(server);
@@ -368,15 +368,32 @@ test('an upload in three PUTs is scanned once, as the whole file', async () => {
 test('blocked, scan error fail-closed and fail-open verdicts for a resumed upload', async () => {
   const s = await start();
   const buf = crypto.randomBytes(1 * MB);
-  const run = async (name) => {
+  // The upload really is split: the first PUT is dropped part way, HEAD shows
+  // what is held, the second PUT carries only the missing bytes, and the
+  // scanner sees the whole file once, while the .part is complete.
+  const run = async (name, ic) => {
     const id = newId();
     await dropAfter(s, name, id, buf, 1, 0, 300000);
     const h = await held(s, name, id, buf.length, 1);
-    return putRaw(s, name, id, buf.subarray(h), 1, { offset: h });
+    assert.ok(h > 0 && h < buf.length, `held ${h}`);
+    assert.equal(fs.statSync(partFile(s, name, id)).size, h, 'the .part holds exactly what HEAD says');
+    const before = ic.seen.reqmods;
+    const rest = buf.subarray(h);
+    assert.equal(rest.length, buf.length - h);
+    const pending = raw(s, 'PUT', `/api/upload/${name}${query(id, buf.length, 1)}&offset=${h}`,
+      { body: rest, headers: { 'content-length': buf.length - h } });
+    for (let i = 0; i < 100 && ic.seen.reqmods === before; i++) await sleep(20);
+    assert.equal(ic.seen.reqmods, before + 1, 'the scan starts once the last byte is in');
+    assert.equal(fs.statSync(partFile(s, name, id)).size, buf.length, 'the .part grew by exactly the missing bytes');
+    const r = await pending;
+    assert.deepEqual(ic.seen.sizes.slice(-1), [buf.length], 'the scanner saw the whole file');
+    assert.deepEqual(ic.seen.hashes.slice(-1), [sha(buf)]);
+    assert.equal(ic.seen.reqmods, before + 1, 'scanned exactly once');
+    return r;
   };
-  const a = await fakeIcap(BLOCK);
+  const a = await recordingIcap(300, BLOCK);
   await scanner(s, a.port);
-  let r = await run('bad.bin');
+  let r = await run('bad.bin', a);
   assert.equal(r.status, 422);
   assert.equal(r.json.error, 'blocked');
   assert.equal(r.json.threat, 'EICAR-Test');
@@ -384,18 +401,18 @@ test('blocked, scan error fail-closed and fail-open verdicts for a resumed uploa
   assert.ok(!fs.existsSync(path.join(s.root, 'bad.bin')));
   assert.equal(s.lines().filter((e) => e.action === 'upload_blocked').length, 1);
 
-  const b = await fakeIcap(FAULT);
+  const b = await recordingIcap(300, FAULT);
   await scanner(s, b.port, { failClosed: true });
-  r = await run('err.bin');
+  r = await run('err.bin', b);
   assert.equal(r.status, 502);
   assert.deepEqual(leftovers(s), []);
   assert.ok(!fs.existsSync(path.join(s.root, 'err.bin')));
 
   await scanner(s, b.port, { failClosed: false });
-  r = await run('open.bin');
+  r = await run('open.bin', b);
   assert.equal(r.status, 200);
   assert.equal(r.json.scan, 'skipped');
-  assert.ok(fs.existsSync(path.join(s.root, 'open.bin')));
+  assert.equal(sha(fs.readFileSync(path.join(s.root, 'open.bin'))), sha(buf));
   assert.deepEqual(leftovers(s), []);
   const errs = s.lines().filter((e) => e.action === 'upload_scan_error');
   assert.deepEqual(errs.map((e) => e.result), ['rejected', 'accepted']);
