@@ -79,6 +79,8 @@ export async function writeSidecar(file, obj) {
 
 const rm = (f) => fsp.rm(f, { force: true });
 const NEW_PART = /^(.+)\.([0-9a-f]{32})\.part$/;
+// A stale sidecar temp file: only this exact shape is ours to delete.
+const OWN_TMP = /^(.+)\.[0-9a-f]{32}\.part\.json\.tmp$/;
 const NEW_SIDECAR = /^(.+)\.([0-9a-f]{32})\.part\.json$/;
 // What the console may say about a file: the id is a secret, so it is left out.
 const label = (rel) => '/' + rel.split(path.sep).join('/').replace(/\.[0-9a-f]{32}\.part(\.json(\.tmp)?)?$/, '');
@@ -104,7 +106,7 @@ export async function scanPartials(root, now, ttlMs) {
   };
 
   for await (const { dir, name } of walk(root)) {
-    if (/\.part\.json\.tmp$/.test(name)) { await drop(dir, name); continue; }
+    if (OWN_TMP.test(name)) { await drop(dir, name); continue; }
     if (NEW_PART.test(name)) { parts.push({ dir, name }); continue; }
     if (name.endsWith('.part')) { await drop(dir, name); continue; }   // old-style
     const m = NEW_SIDECAR.exec(name);

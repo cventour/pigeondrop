@@ -430,3 +430,21 @@ test('redactId hides the id in partial-shaped names and leaves other text alone'
   assert.equal(redactId(undefined), undefined);
   assert.equal(redactId(42), 42);
 });
+
+test('scanPartials deletes only its own stale sidecar temp files', async () => {
+  const root = tmp(), now = 1_800_000_000_000;
+  const touch = (rel) => { fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true }); fs.writeFileSync(path.join(root, rel), 'x'); };
+  touch('notes.part.json.tmp');                              // a user's file that only looks like one
+  touch(`sub/short.${'a'.repeat(31)}.part.json.tmp`);
+  touch(`UP.${'A'.repeat(32)}.part.json.tmp`);
+  touch(`x.${ID}.part.json.tmp`);                            // ours
+  touch(`sub/y.bin.${ID2}.part.json.tmp`);                   // ours
+  const { removed } = await scanPartials(root, now, TTL);
+  assert.ok(fs.existsSync(path.join(root, 'notes.part.json.tmp')));
+  assert.ok(fs.existsSync(path.join(root, 'sub', `short.${'a'.repeat(31)}.part.json.tmp`)));
+  assert.ok(fs.existsSync(path.join(root, `UP.${'A'.repeat(32)}.part.json.tmp`)));
+  assert.ok(!fs.existsSync(path.join(root, `x.${ID}.part.json.tmp`)));
+  assert.ok(!fs.existsSync(path.join(root, 'sub', `y.bin.${ID2}.part.json.tmp`)));
+  assert.deepEqual(removed.sort(), ['/sub/y.bin', '/x']);
+  fs.rmSync(root, { recursive: true });
+});
