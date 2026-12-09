@@ -582,6 +582,13 @@ async function uploadHead(req, res, rel, q) {
   const full = safe(rel);
   pruneResults();
   const e = q.id && partials.get(q.id);
+  if (!e && q.id && full) {
+    // Finished already: say so, so a lost answer is not followed by a second copy.
+    const done = results.get(q.id);
+    if (done && done.path === relPath(full) && done.size === q.size && done.lastModified === q.lastModified) {
+      return end(200, { 'x-upload-offset': String(done.size) });
+    }
+  }
   if (!e || !full) return end(404);
   await e.ready.catch(() => {});
   if (partials.get(q.id) !== e || e.meta.path !== relPath(full)
@@ -643,7 +650,8 @@ async function resumable(req, res, full, name, q) {
               const st = await fsp.statfs(await nearest(dir));
               if (Number(st.bavail) * Number(st.bsize) < size) { const err = new Error('space'); err.space = true; throw err; }
             } catch (err) { if (err.space) throw err; }
-            await fsp.mkdir(dir, { recursive: true });
+            try { await fsp.mkdir(dir, { recursive: true }); }
+            catch (err) { if (err.code === 'EEXIST' || err.code === 'ENOTDIR') err.badPath = true; throw err; }
             await (await fsp.open(e.part, 'wx')).close();
             made = true;
             await writeSidecar(e.json, { ...e.meta });
@@ -653,7 +661,7 @@ async function resumable(req, res, full, name, q) {
               await fsp.rm(e.part, { force: true }).catch(() => {});
               await fsp.rm(e.json, { force: true }).catch(() => {});
             }
-            if (err.code === 'EEXIST') err.taken = true;
+            if (err.code === 'EEXIST' && !err.badPath) err.taken = true;
             throw err;
           }
         })();
@@ -661,6 +669,7 @@ async function resumable(req, res, full, name, q) {
         try { await e.ready; }
         catch (err) {
           if (err.taken) return { deny: [404, { error: 'unknown upload' }, 'unknown upload'] };
+          if (err.badPath) return { deny: [400, { error: 'bad path' }, 'bad path'] };
           if (err.space) return { deny: [507, { error: 'not enough free disk space' }, 'not enough free disk space'] };
           throw err;
         }
@@ -700,7 +709,7 @@ async function resumable(req, res, full, name, q) {
         const cl = req.headers['content-length'];
         if (cl === undefined) return { deny: [411, { error: 'length required' }, 'length required'] };
         if (!/^[0-9]{1,16}$/.test(cl) || Number(cl) !== size - offset) return { deny: [400, { error: 'content length does not match size' }, 'bad content length'] };
-        m.resumes += 1;
+        if (size - offset > 0) m.resumes += 1;   // asking for the result again is not a resume
         m.lastActivity = Date.now();
         await saveMeta(entry);
       }
@@ -1349,8 +1358,9 @@ server.listen(PORT, HOST, () => {
 });
 
 // Finish what is in flight before exiting. Without this, a restart during a
-// large upload drops the connection and leaves a .part behind — and an
-// updater that restarts services is exactly the thing most likely to do it.
+// large upload drops the connection — the partial is kept and the upload can
+// carry on, but finishing is better — and an updater that restarts services
+// is exactly the thing most likely to do it.
 let closing = false;
 for (const sig of ['SIGTERM', 'SIGINT']) {
   process.on(sig, () => {

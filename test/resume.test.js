@@ -197,7 +197,10 @@ test('two parts: a dropped upload resumes from what the server holds and finishe
   assert.deepEqual([r.json.ok, r.json.name, r.json.size, r.json.scan], [true, 'big.bin', buf.length, 'off']);
   assert.equal(sha(fs.readFileSync(path.join(s.root, 'big.bin'))), sha(buf));
   assert.deepEqual(leftovers(s), []);
-  assert.equal((await head(s, 'big.bin', id, buf.length, lm)).status, 404);
+  // finished: HEAD now says everything is held, so a lost answer is not re-sent
+  const done = await head(s, 'big.bin', id, buf.length, lm);
+  assert.equal(done.status, 200);
+  assert.equal(done.headers['x-upload-offset'], String(buf.length));
 });
 
 test('three parts, and a resume at offset 0 after a drop that held nothing', async () => {
@@ -826,4 +829,50 @@ test('no upload id reaches the activity log, through successful and refused resu
   const log = fs.readFileSync(s.logFile, 'utf8');
   assert.ok(log.includes('"resumed":1'));
   assert.ok(!log.includes(id) && !log.includes(other));
+});
+
+// --- final review fixes ---------------------------------------------------------
+test('HEAD still answers 200 with the full size once the upload has finished, and 404 for any other mismatch', async () => {
+  const s = await start();
+  const buf = crypto.randomBytes(5000), id = newId(), lm = 9;
+  assert.equal((await putRaw(s, 'fin.bin', id, buf, lm)).status, 200);
+  const ok = await head(s, 'fin.bin', id, buf.length, lm);
+  assert.equal(ok.status, 200);
+  assert.equal(ok.headers['x-upload-offset'], String(buf.length));
+  assert.equal((await head(s, 'other.bin', id, buf.length, lm)).status, 404);
+  assert.equal((await head(s, 'fin.bin', id, buf.length + 1, lm)).status, 404);
+  assert.equal((await head(s, 'fin.bin', id, buf.length, lm + 1)).status, 404);
+  assert.equal((await head(s, 'fin.bin', newId(), buf.length, lm)).status, 404);
+  assert.equal((await head(s, 'fin.bin', id, buf.length, lm)).text, '');
+});
+
+test('a path that runs through a file is refused with 400 bad path, not "unknown upload"', async () => {
+  const s = await start();
+  fs.mkdirSync(s.root, { recursive: true });
+  fs.writeFileSync(path.join(s.root, 'a'), 'i am a file');
+  const buf = crypto.randomBytes(100), id = newId();
+  const r = await putRaw(s, 'a/b.bin', id, buf, 1);
+  assert.equal(r.status, 400);
+  assert.deepEqual(r.json, { error: 'bad path' });
+  assert.ok(!r.text.includes(id));
+  assert.ok(s.lines().some((e) => e.action === 'upload' && e.result === 'rejected' && e.reason === 'bad path'));
+  assert.doesNotMatch(JSON.stringify(s.lines()), /[0-9a-f]{32}/i);
+  assert.equal(fs.readFileSync(path.join(s.root, 'a'), 'utf8'), 'i am a file');
+  assert.deepEqual(leftovers(s), []);
+  assert.equal((await head(s, 'a/b.bin', id, buf.length, 1)).status, 404);
+});
+
+test('only a PUT that continues a partial with bytes counts as a resume, including from offset 0', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pd-')); dirs.push(dir);
+  const root = path.join(dir, 'files'), id0 = newId(), idE = newId();
+  seedPair(root, 'zero.bin', id0, {}, { part: '' });                 // registered, nothing held
+  seedPair(root, 'empty.bin', idE, {}, { part: 'abcdefghij' });      // everything held, only the result missing
+  const s = await start({}, dir);
+  const ten = Buffer.from('abcdefghij');
+  assert.equal((await putRaw(s, 'zero.bin', id0, ten, 5)).status, 200);
+  assert.equal((await putRaw(s, 'empty.bin', idE, Buffer.alloc(0), 5, { offset: 10 })).status, 200);
+  const ups = s.lines().filter((e) => e.action === 'upload' && e.result !== 'rejected');
+  assert.equal(ups.length, 2);
+  assert.equal(ups.find((e) => e.path === '/zero.bin').resumed, 1);
+  assert.ok(!('resumed' in ups.find((e) => e.path === '/empty.bin')));
 });
