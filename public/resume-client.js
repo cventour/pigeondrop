@@ -37,6 +37,13 @@ function classifyFailure({ status, error, networkError, stalled }) {
   return 'fatal';
 }
 
+// Some failures are final for the moment but not for the upload: a full disk
+// keeps what arrived, so Retry should carry on with the same id (ask what the
+// server holds, send the rest) instead of starting a new upload from 0.
+function retryContinues({ status }) {
+  return status === 507;
+}
+
 // After a 409 mismatch the browser asks again how much the server holds. Carry
 // on from there once, if it really is a different amount; otherwise start over.
 function onMismatch({ heldBefore, headStatus, headHeld, alreadyRetried }) {

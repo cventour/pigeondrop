@@ -1076,7 +1076,8 @@ function upload(file, card, mode) {
     end();
   };
 
-  // Stop for good (or until the person presses Retry). Retry starts afresh.
+  // Stop for good (or until the person presses Retry). Retry starts afresh,
+  // except after a full disk, which continues (see retryContinues).
   const stop = (message, retry = true, detail) => {
     stopTimers();
     card.classList.remove('lost');
@@ -1219,6 +1220,17 @@ function upload(file, card, mode) {
         stop(j.threat ? `blocked: ${j.threat}` : 'blocked by scanner', false, j.reason);
       } else if (kind === 'verdict') {
         stop('not scanned, rejected', true, j.detail);
+      } else if (retryContinues({ status: xhr.status })) {
+        // The disk is full; the server kept what arrived. Retry keeps this
+        // upload's id and continues from the held bytes, not from 0.
+        stopTimers();
+        card.classList.remove('lost');
+        fail(card, pct, j.error || 'failed', file, false);
+        const b = document.createElement('button');
+        b.className = 'q-retry'; b.textContent = 'Retry';
+        b.onclick = () => new Promise((r) => { st.finish = r; st.allSent = false; clearAlerts(); resume(); }).then(refresh);
+        card.append(b);
+        end();
       } else {
         let m = j.error || 'failed';
         if (xhr.status === 409 && j.error === 'exists') m = 'already exists';

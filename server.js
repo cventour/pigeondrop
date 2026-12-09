@@ -802,6 +802,29 @@ async function nearest(dir) {
 // only so the tests need not wait two minutes.
 const UPLOAD_IDLE_MS = Number(process.env.UPLOAD_IDLE_MS) || 120e3;
 
+// A write that failed because the disk (or the quota) is full.
+const diskFull = (err) => !!err && (err.code === 'ENOSPC' || err.code === 'EDQUOT');
+const DISK_FULL = { error: 'not enough free disk space' };
+
+// TEST ONLY: PIGEONDROP_TEST_ENOSPC_AFTER=<bytes>, read once at startup, makes
+// every upload write fail with ENOSPC after that many bytes of a request, so
+// the tests can fill a "disk" without filling one. Unset in production, where
+// this returns null and the write path is untouched.
+const TEST_ENOSPC_AFTER = process.env.PIGEONDROP_TEST_ENOSPC_AFTER === undefined ? null : Number(process.env.PIGEONDROP_TEST_ENOSPC_AFTER);
+function testEnospc() {
+  if (TEST_ENOSPC_AFTER === null) return null;
+  let n = 0;
+  return new Transform({
+    transform(c, _e, cb) {
+      if (n + c.length <= TEST_ENOSPC_AFTER) { n += c.length; return cb(null, c); }
+      const keep = Math.max(0, TEST_ENOSPC_AFTER - n);
+      n = TEST_ENOSPC_AFTER;
+      this.push(c.subarray(0, keep));
+      cb(Object.assign(new Error('no space left on device'), { code: 'ENOSPC' }));
+    },
+  });
+}
+
 // Cuts the request if the body stalls. Only armed while the server is waiting
 // for body bytes: call the returned function once the body has ended, so a
 // long scan afterwards is never mistaken for silence.
@@ -832,7 +855,8 @@ async function receive(req, res, entry, rec, offset, send) {
   if (req.destroyed && !req.complete) count.destroy(new Error('connection closed'));
   const bodyDone = watchIdle(req);
   req.pipe(count);
-  try { await pipeline(count, ws); }
+  const gate = testEnospc();
+  try { await (gate ? pipeline(count, gate, ws) : pipeline(count, ws)); }
   catch (err) { failed = err; }
   await wsClosed;
   req.unpipe(count);
@@ -845,6 +869,12 @@ async function receive(req, res, entry, rec, offset, send) {
   } finally { rec.resolveClosed(); }
 
   if (over) { req.resume(); logActivity(req, 'upload', { path: meta.path, result: 'rejected', reason: 'too much data' }); return json(res, 413, { error: 'too much data' }); }
+  if (diskFull(failed)) {
+    // What was written stays: the upload continues from it once there is room.
+    req.resume();
+    logActivity(req, 'upload', { path: meta.path, result: 'rejected', reason: DISK_FULL.error });
+    return json(res, 507, DISK_FULL);
+  }
   if (failed) {
     // The client is gone (or about to be): nothing to tell it, and what
     // arrived stays for the next try.
@@ -977,7 +1007,8 @@ async function upload(req, res, rel, q) {
     if (req.destroyed && !req.complete) body.destroy(new Error('connection closed'));
     const bodyDone = watchIdle(req);
     req.pipe(body);
-    try { await pipeline(body, fs.createWriteStream(tmp)); }
+    const gate = testEnospc();
+    try { await (gate ? pipeline(body, gate, fs.createWriteStream(tmp)) : pipeline(body, fs.createWriteStream(tmp))); }
     finally { req.unpipe(body); bodyDone(); }
 
     const cfg = settings.icap;
@@ -1011,6 +1042,11 @@ async function upload(req, res, rel, q) {
     json(res, 200, { ok: true, name, size: st.size, scan, note });
   } catch (err) {
     await fsp.rm(tmp, { force: true });
+    if (diskFull(err)) {
+      req.resume();
+      logActivity(req, 'upload', { path: relPath(full), result: 'rejected', reason: DISK_FULL.error });
+      return json(res, 507, DISK_FULL);
+    }
     json(res, 500, { error: String(err.message || err) });
   }
 }

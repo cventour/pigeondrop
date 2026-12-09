@@ -291,7 +291,7 @@ test('scanPartials leaves upper-case .PART files alone: only lower-case new-styl
 const rc = {};
 vm.runInNewContext(fs.readFileSync(path.join(import.meta.dirname, '..', 'public', 'resume-client.js'), 'utf8')
   + ';this.newUploadId = newUploadId; this.backoffDelay = backoffDelay; this.RETRY_GIVE_UP_MS = RETRY_GIVE_UP_MS;'
-  + 'this.classifyFailure = classifyFailure; this.onMismatch = onMismatch; this.resumedText = resumedText; this.shouldWatchStall = shouldWatchStall; this.onUnknown = onUnknown; this.countsAsResume = countsAsResume;', rc);
+  + 'this.classifyFailure = classifyFailure; this.onMismatch = onMismatch; this.resumedText = resumedText; this.shouldWatchStall = shouldWatchStall; this.onUnknown = onUnknown; this.countsAsResume = countsAsResume; this.retryContinues = retryContinues;', rc);
 
 test('newUploadId: 32 lowercase hex from 16 bytes of the given source', () => {
   let asked = 0;
@@ -399,4 +399,10 @@ test('enoughSpace: room, no room because of promised bytes, and exactly equal', 
   // five 4 GB partials against 5 GB free: the second is already too much
   const GB = 1024 ** 3;
   assert.equal(enoughSpace(5 * GB, 4 * GB, outstandingBytes([{ size: 4 * GB, held: 0 }])), false);
+});
+
+test('retryContinues: a full disk keeps the upload id, so Retry continues from the held bytes', () => {
+  assert.equal(rc.retryContinues({ status: 507 }), true);
+  for (const status of [400, 404, 409, 413, 422, 429, 500, 502, 503]) assert.equal(rc.retryContinues({ status }), false, String(status));
+  assert.equal(rc.classifyFailure({ status: 507 }), 'fatal');
 });

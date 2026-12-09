@@ -1054,3 +1054,38 @@ test('a long scan after the last byte is not cut by the idle limit', async () =>
   assert.equal(a.json.scan, 'clean');
   assert.equal(sha(fs.readFileSync(path.join(s.root, 'scan.bin'))), sha(buf));
 });
+
+// --- disk full while writing -------------------------------------------------
+
+test('disk full during a resumable upload answers 507, keeps the partial, and resumes once space is back', async () => {
+  const s = await start({ PIGEONDROP_TEST_ENOSPC_AFTER: '300000' });
+  const buf = crypto.randomBytes(MB), id = newId(), lm = 1700000000000;
+  const r = await putRaw(s, 'full.bin', id, buf, lm);
+  assert.equal(r.status, 507, r.text);
+  assert.deepEqual(r.json, { error: 'not enough free disk space' });
+  const h = await held(s, 'full.bin', id, buf.length, lm);
+  assert.ok(h > 0 && h <= 300000, `held ${h}`);          // what reached the disk before it filled
+  assert.equal(fs.statSync(partFile(s, 'full.bin', id)).size, h);
+  const rej = s.lines().filter((l) => l.action === 'upload' && l.result === 'rejected');
+  assert.deepEqual(rej.map((l) => l.reason), ['not enough free disk space']);
+  assert.ok(!JSON.stringify(s.lines()).includes(id) && !s.output().includes(id), 'no id in log or console');
+  // space is back (a restart without the fault): continue from the held bytes
+  s.proc.kill(); await exited(s);
+  const s2 = await start({}, s.dir);
+  assert.equal(await held(s2, 'full.bin', id, buf.length, lm), h);
+  const r2 = await putRaw(s2, 'full.bin', id, buf.subarray(h), lm, { offset: h });
+  assert.equal(r2.status, 200, r2.text);
+  assert.equal(sha(fs.readFileSync(path.join(s2.root, 'full.bin'))), sha(buf));
+  assert.deepEqual(leftovers(s2), []);
+});
+
+test('disk full during a plain upload answers 507 and leaves nothing behind', async () => {
+  const s = await start({ PIGEONDROP_TEST_ENOSPC_AFTER: '300000' });
+  const r = await raw(s, 'PUT', '/api/upload/plain-full.bin', { body: crypto.randomBytes(MB) });
+  assert.equal(r.status, 507, r.text);
+  assert.deepEqual(r.json, { error: 'not enough free disk space' });
+  assert.ok(!fs.existsSync(path.join(s.root, 'plain-full.bin')));
+  assert.deepEqual(leftovers(s), []);
+  const rej = s.lines().filter((l) => l.action === 'upload' && l.result === 'rejected');
+  assert.deepEqual(rej.map((l) => l.reason), ['not enough free disk space']);
+});
