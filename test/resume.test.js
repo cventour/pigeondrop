@@ -876,3 +876,93 @@ test('only a PUT that continues a partial with bytes counts as a resume, includi
   assert.equal(ups.find((e) => e.path === '/zero.bin').resumed, 1);
   assert.ok(!('resumed' in ups.find((e) => e.path === '/empty.bin')));
 });
+
+// ---- eviction of idle partials at the cap ----
+// PARTIAL_EVICT_IDLE_MS is a test-only knob (default 5 minutes). Seeded pairs
+// carry an old lastActivity, so most of these need no waiting.
+const MIN = 60 * 1000;
+const sidecars = (s) => leftovers(s).filter((n) => n.endsWith('.json'));
+
+test('at the cap the oldest idle partial is evicted and the new upload is accepted', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pd-')); dirs.push(dir);
+  const [oldest, newer] = [newId(), newId()];
+  seedPair(path.join(dir, 'files'), 'older.bin', oldest, { lastActivity: Date.now() - 3 * 60 * MIN });
+  seedPair(path.join(dir, 'files'), 'newer.bin', newer, { lastActivity: Date.now() - 20 * MIN });
+  const s = await start({ PARTIAL_UPLOADS_MAX: '2' }, dir);
+  const buf = crypto.randomBytes(1000);
+  const r = await raw(s, 'PUT', `/api/upload/new.bin${query(newId(), buf.length, 1)}`, { body: buf });
+  assert.equal(r.status, 200);
+  assert.deepEqual(leftovers(s).sort(), [`newer.bin.${newer}.part`, `newer.bin.${newer}.part.json`].sort());
+  assert.equal((await head(s, 'older.bin', oldest, 10, 5)).status, 404);
+  assert.equal((await head(s, 'newer.bin', newer, 10, 5)).status, 200);
+  assert.match(s.output(), /evicted idle partial upload: \/older\.bin/);
+  assert.doesNotMatch(s.output(), /[0-9a-f]{32}/i);
+  assert.doesNotMatch(JSON.stringify(s.lines()), /[0-9a-f]{32}/i);
+});
+
+test('a partial idle for less than the minimum is not evicted: 429', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pd-')); dirs.push(dir);
+  const ids = [newId(), newId()];
+  seedPair(path.join(dir, 'files'), 'a.bin', ids[0], { lastActivity: Date.now() - 1 * MIN });
+  seedPair(path.join(dir, 'files'), 'b.bin', ids[1], { lastActivity: Date.now() - 2 * MIN });
+  const s = await start({ PARTIAL_UPLOADS_MAX: '2' }, dir);
+  const buf = crypto.randomBytes(1000);
+  const r = await raw(s, 'PUT', `/api/upload/c.bin${query(newId(), buf.length, 1)}`, { body: buf });
+  assert.equal(r.status, 429);
+  assert.equal(sidecars(s).length, 2);
+  assert.doesNotMatch(s.output(), /evicted/);
+});
+
+test('a partial with a request still open is never evicted, and with every slot busy the answer is 429', async () => {
+  const s = await start({ PARTIAL_UPLOADS_MAX: '2', PARTIAL_EVICT_IDLE_MS: '1' });
+  const buf = crypto.randomBytes(400000), ids = [newId(), newId(), newId()];
+  const open = [];
+  for (const id of ids.slice(0, 2)) open.push(await dropAfter(s, 'o.bin', id, buf, 1, 0, 100000, { keepOpen: true }));
+  await sleep(300);
+  const r = await raw(s, 'PUT', `/api/upload/p.bin${query(ids[2], buf.length, 1)}`, { body: buf });
+  assert.equal(r.status, 429);
+  assert.equal(sidecars(s).length, 2);
+  for (const id of ids.slice(0, 2)) assert.equal((await head(s, 'o.bin', id, buf.length, 1)).status, 200);
+  assert.doesNotMatch(s.output(), /evicted/);
+  for (const q of open) q.destroy();
+});
+
+test('with one busy and one idle partial, only the idle one is evicted', async () => {
+  const s = await start({ PARTIAL_UPLOADS_MAX: '2', PARTIAL_EVICT_IDLE_MS: '200' });
+  const buf = crypto.randomBytes(400000), [busy, idle, third] = [newId(), newId(), newId()];
+  await dropAfter(s, 'i.bin', idle, buf, 1, 0, 100000);
+  await held(s, 'i.bin', idle, buf.length, 1);
+  const open = await dropAfter(s, 'b.bin', busy, buf, 1, 0, 100000, { keepOpen: true });
+  await sleep(400);
+  const r = await raw(s, 'PUT', `/api/upload/t.bin${query(third, buf.length, 1)}`, { body: buf });
+  assert.equal(r.status, 200);
+  assert.equal((await head(s, 'i.bin', idle, buf.length, 1)).status, 404);
+  assert.equal((await head(s, 'b.bin', busy, buf.length, 1)).status, 200);
+  assert.equal((await putRaw(s, 'i.bin', idle, buf.subarray(100000), 1, { offset: 100000 })).status, 404);
+  open.destroy();
+});
+
+test('two first PUTs at the cap at once never exceed it and never evict the same entry twice', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pd-')); dirs.push(dir);
+  const [idle, busy] = [newId(), newId()];
+  seedPair(path.join(dir, 'files'), 'idle.bin', idle, { lastActivity: Date.now() - 60 * MIN });
+  const s = await start({ PARTIAL_UPLOADS_MAX: '2' }, dir);
+  const buf = crypto.randomBytes(400000);
+  const open = [await dropAfter(s, 'busy.bin', busy, buf, 1, 0, 100000, { keepOpen: true })];
+  await sleep(200);
+  const [x, y] = [newId(), newId()];
+  const statuses = await Promise.all([x, y].map((id) => new Promise((resolve) => {
+    const req = http.request({ host: '127.0.0.1', port: s.port, method: 'PUT', agent: false,
+      path: `/api/upload/n-${id.slice(0, 4)}.bin${query(id, buf.length, 1)}`,
+      headers: { 'user-agent': UA, 'content-length': buf.length } }, (res) => { res.resume(); resolve(res.statusCode); });
+    req.on('error', () => resolve(0));
+    setTimeout(() => resolve(0), 1500);       // the winner is still receiving: no answer yet
+    req.write(buf.subarray(0, 1000)); open.push(req);
+  })));
+  assert.deepEqual(statuses.sort(), [0, 429]);
+  assert.equal(sidecars(s).length, 2, 'the cap holds');
+  assert.equal((await head(s, 'idle.bin', idle, 10, 5)).status, 404);
+  assert.equal((await head(s, 'busy.bin', busy, buf.length, 1)).status, 200);
+  assert.equal((s.output().match(/evicted idle partial upload/g) || []).length, 1);
+  for (const q of open) q.destroy();
+});

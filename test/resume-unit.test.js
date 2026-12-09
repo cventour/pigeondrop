@@ -10,7 +10,7 @@ import crypto from 'node:crypto';
 import {
   parseUploadQuery, partName, sidecarName, isPartialName, nameTooLong,
   validateSidecar, readSidecar, writeSidecar, scanPartials, sweepPartials,
-  PART_SUFFIX_MAX,
+  PART_SUFFIX_MAX, pickEvictable,
 } from '../resume.js';
 
 const ID = '0123456789abcdef0123456789abcdef';
@@ -367,4 +367,19 @@ test('countsAsResume: every continuation with bytes, including from offset 0; ne
   assert.equal(c({ started: false, bodyBytes: 10 }), false);
   assert.equal(c({ started: true, bodyBytes: 0 }), false);
   assert.equal(c({ started: false, bodyBytes: 0 }), false);
+});
+
+test('pickEvictable takes the oldest idle entry, skipping busy, recent and skipped ones', () => {
+  const now = 1_000_000, MIN5 = 300_000;
+  const reg = new Map([
+    ['a', { id: 'a', meta: { lastActivity: now - 400_000 } }],
+    ['b', { id: 'b', meta: { lastActivity: now - 900_000 } }],
+    ['c', { id: 'c', meta: { lastActivity: now - 10_000 } }],
+    ['d', { id: 'd', meta: { lastActivity: now + 5_000_000 } }],   // a future stamp is just-touched
+  ]);
+  assert.equal(pickEvictable(reg, now, MIN5).id, 'b');
+  assert.equal(pickEvictable(reg, now, MIN5, (id) => id === 'b').id, 'a');
+  assert.equal(pickEvictable(reg, now, MIN5, () => false, new Set(['b'])).id, 'a');
+  assert.equal(pickEvictable(reg, now, MIN5, (id) => id !== 'c'), null);
+  assert.equal(pickEvictable(new Map(), now, MIN5), null);
 });

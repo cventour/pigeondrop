@@ -133,3 +133,17 @@ export async function sweepPartials(registry, now, ttlMs, isBusy = () => false, 
   }
   return removed;
 }
+
+// Eviction at the cap: the oldest idle partial that nobody owns. `isBusy(id)`
+// covers a live request, a scan in progress or a held lock. An entry whose
+// lastActivity is in the future counts as just touched.
+export function pickEvictable(registry, now, minIdleMs, isBusy = () => false, skip = new Set()) {
+  let best = null;
+  for (const [id, e] of registry) {
+    if (skip.has(id) || isBusy(id)) continue;
+    const last = Math.min(e.meta.lastActivity, now);
+    if (now - last < minIdleMs) continue;
+    if (!best || last < Math.min(best.meta.lastActivity, now)) best = e;
+  }
+  return best;
+}

@@ -20,7 +20,7 @@ import { once } from 'node:events';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { settingsDiff } from './settings-diff.js';
-import { parseUploadQuery, partName, sidecarName, isPartialName, nameTooLong, writeSidecar, scanPartials, sweepPartials } from './resume.js';
+import { parseUploadQuery, partName, sidecarName, isPartialName, nameTooLong, writeSidecar, scanPartials, sweepPartials, pickEvictable } from './resume.js';
 
 // Resolved, because safe() compares against this string: a relative
 // REPO_ROOT would never match an absolute resolved path, and every
@@ -48,6 +48,10 @@ const SUBTITLE = process.env.REPO_SUBTITLE || 'Drop files in. Take files out.';
 // Unfinished resumable uploads: how many the server will hold at once, and how
 // long one may sit untouched before it is cleaned up.
 const PARTIAL_MAX = Number(process.env.PARTIAL_UPLOADS_MAX) || 16;
+// A partial must have been idle this long before a new upload may evict it at
+// the cap: longer than the client's 60 s backoff plus its 30 s stall.
+// PARTIAL_EVICT_IDLE_MS exists only so the tests need not wait 5 minutes.
+const PARTIAL_EVICT_IDLE_MS = Number(process.env.PARTIAL_EVICT_IDLE_MS) || 5 * 60e3;
 const PARTIAL_TTL_MS = (Number(process.env.PARTIAL_TTL_HOURS) || 24) * 3600e3;
 
 // --- path safety -----------------------------------------------------------
@@ -565,6 +569,37 @@ async function dropEntry(e, { part = true } = {}) {
   await fsp.rm(e.json + '.tmp', { force: true });
 }
 
+// First PUTs are admitted one at a time (a promise chain, no I/O but eviction).
+let admitChain = Promise.resolve();
+function admit(fn) {
+  const p = admitChain.then(fn);
+  admitChain = p.catch(() => {});
+  return p;
+}
+
+// Frees one slot at the cap by removing the oldest partial that has been idle
+// for PARTIAL_EVICT_IDLE_MS and that no live request owns (not receiving, not
+// scanning, lock free). Removal takes that upload's lock and looks again, as
+// the sweep does: a resume that arrived since the pick wins. `tried` holds
+// entries already passed over, so a lost race is not retried forever.
+// Answers whether a slot was freed.
+async function evictIdle(tried) {
+  const busy = (id) => active.has(id) || finishing.has(id) || locks.has(id);
+  for (;;) {
+    const c = pickEvictable(partials, Date.now(), PARTIAL_EVICT_IDLE_MS, busy, tried);
+    if (!c) return false;
+    tried.add(c.id);
+    const gone = await withLock(c.id, async () => {
+      const now = Date.now();
+      if (partials.get(c.id) !== c || active.has(c.id) || finishing.has(c.id)
+          || now - Math.min(c.meta.lastActivity, now) < PARTIAL_EVICT_IDLE_MS) return false;
+      try { await dropEntry(c); } catch (err) { partials.set(c.id, c); throw err; }
+      return true;
+    }).catch(() => false);
+    if (gone) { console.log(`evicted idle partial upload: ${c.meta.path}`); return true; }
+  }
+}
+
 async function withLock(id, fn) {
   const prev = locks.get(id) || Promise.resolve();
   let release;
@@ -629,9 +664,6 @@ async function resumable(req, res, full, name, q) {
         const cl = req.headers['content-length'];
         if (cl === undefined) return { deny: [411, { error: 'length required' }, 'length required'] };
         if (!/^[0-9]{1,16}$/.test(cl) || Number(cl) !== size) return { deny: [400, { error: 'content length does not match size' }, 'bad content length'] };
-        if (partials.size >= PARTIAL_MAX) {
-          return { deny: [429, { error: 'too many unfinished uploads on this server; try again later' }, 'too many partial uploads'] };
-        }
         const dir = path.dirname(full), now = Date.now();
         entry = {
           id, dir, name, part: path.join(dir, partName(name, id)), json: path.join(dir, sidecarName(name, id)),
@@ -640,32 +672,45 @@ async function resumable(req, res, full, name, q) {
                   created: now, lastActivity: now, resumes: 0, state: 'open' },
         };
         const e = entry;
-        // Registered before anything is awaited, so the cap counts it and a
-        // second request for the same id waits for it instead of racing it.
-        partials.set(id, e);
-        e.ready = (async () => {
-          let made = false;           // only what this request created is ever removed
-          try {
-            try {
-              const st = await fsp.statfs(await nearest(dir));
-              if (Number(st.bavail) * Number(st.bsize) < size) { const err = new Error('space'); err.space = true; throw err; }
-            } catch (err) { if (err.space) throw err; }
-            try { await fsp.mkdir(dir, { recursive: true }); }
-            catch (err) { if (err.code === 'EEXIST' || err.code === 'ENOTDIR') err.badPath = true; throw err; }
-            await (await fsp.open(e.part, 'wx')).close();
-            made = true;
-            await writeSidecar(e.json, { ...e.meta });
-          } catch (err) {
-            partials.delete(id);
-            if (made) {
-              await fsp.rm(e.part, { force: true }).catch(() => {});
-              await fsp.rm(e.json, { force: true }).catch(() => {});
-            }
-            if (err.code === 'EEXIST' && !err.badPath) err.taken = true;
-            throw err;
+        // Admission is one at a time: the cap check, any eviction and the
+        // registration happen together, so two first PUTs at the cap neither
+        // evict the same entry nor both slip in. Registered before anything
+        // else is awaited, so the cap counts it and a second request for the
+        // same id waits for it instead of racing it.
+        const full429 = await admit(async () => {
+          const tried = new Set();
+          while (partials.size >= PARTIAL_MAX) {
+            if (!(await evictIdle(tried))) return true;
           }
-        })();
-        e.ready.catch(() => {});
+          partials.set(id, e);
+          e.ready = (async () => {
+            let made = false;           // only what this request created is ever removed
+            try {
+              try {
+                const st = await fsp.statfs(await nearest(dir));
+                if (Number(st.bavail) * Number(st.bsize) < size) { const err = new Error('space'); err.space = true; throw err; }
+              } catch (err) { if (err.space) throw err; }
+              try { await fsp.mkdir(dir, { recursive: true }); }
+              catch (err) { if (err.code === 'EEXIST' || err.code === 'ENOTDIR') err.badPath = true; throw err; }
+              await (await fsp.open(e.part, 'wx')).close();
+              made = true;
+              await writeSidecar(e.json, { ...e.meta });
+            } catch (err) {
+              partials.delete(id);
+              if (made) {
+                await fsp.rm(e.part, { force: true }).catch(() => {});
+                await fsp.rm(e.json, { force: true }).catch(() => {});
+              }
+              if (err.code === 'EEXIST' && !err.badPath) err.taken = true;
+              throw err;
+            }
+          })();
+          e.ready.catch(() => {});
+          return false;
+        });
+        if (full429) {
+          return { deny: [429, { error: 'too many unfinished uploads on this server; try again later' }, 'too many partial uploads'] };
+        }
         try { await e.ready; }
         catch (err) {
           if (err.taken) return { deny: [404, { error: 'unknown upload' }, 'unknown upload'] };
