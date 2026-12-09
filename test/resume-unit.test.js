@@ -292,7 +292,7 @@ const rc = {};
 vm.runInNewContext(fs.readFileSync(path.join(import.meta.dirname, '..', 'public', 'resume-client.js'), 'utf8')
   + ';this.newUploadId = newUploadId; this.backoffDelay = backoffDelay; this.RETRY_GIVE_UP_MS = RETRY_GIVE_UP_MS;'
   + 'this.classifyFailure = classifyFailure; this.onMismatch = onMismatch; this.resumedText = resumedText; this.shouldWatchStall = shouldWatchStall; this.onUnknown = onUnknown; this.countsAsResume = countsAsResume; this.retryContinues = retryContinues; this.allBytesSent = allBytesSent; this.retryReset = retryReset;'
-  + 'this.RESPONSE_WAIT_MS = RESPONSE_WAIT_MS; this.responseWaitMs = responseWaitMs; this.makeResponseWatch = makeResponseWatch; this.retryWindowOver = retryWindowOver;', rc);
+  + 'this.RESPONSE_WAIT_MS = RESPONSE_WAIT_MS; this.responseWaitMs = responseWaitMs; this.makeResponseWatch = makeResponseWatch; this.retryWindowOver = retryWindowOver; this.stopClass = stopClass;', rc);
 
 test('newUploadId: 32 lowercase hex from 16 bytes of the given source', () => {
   let asked = 0;
@@ -500,4 +500,10 @@ test('repeated response timeouts back off and give up after the 30-minute window
   assert.equal(rc.retryWindowOver({ failingSince: null, now: 1e12 }), false);
   assert.equal(rc.retryWindowOver({ failingSince: 0, now: 30 * 60 * 1000 }), false);
   assert.equal(rc.retryWindowOver({ failingSince: 0, now: 30 * 60 * 1000 + 1 }), true);
+});
+
+test('stopClass: may-already-be-saved is a warning, the rest are errors', () => {
+  assert.equal(rc.stopClass('check'), 'maybe');
+  assert.equal(rc.stopClass('stop'), 'err');
+  assert.equal(rc.stopClass(undefined), 'err');
 });

@@ -100,6 +100,8 @@ button.act.primary:hover{background:var(--signal);color:#0d0f11;border-color:var
   font-variant-numeric:tabular-nums}
 .q-note:empty{display:none}
 .q.done .q-bar i{background:var(--steel-faint)}
+.q.maybe .q-pct{color:var(--amber)}
+.q.maybe .q-bar i{background:var(--amber);width:100%}
 .q.err .q-pct{color:var(--danger)}
 .q.err .q-bar i{background:var(--danger);width:100%}
 .q-retry{grid-column:1/-1;justify-self:start;margin-top:8px;
@@ -1046,7 +1048,7 @@ function upload(file, card, mode) {
     + (withOffset ? '&offset=' + offset : '') + (withOffset && mode ? '&mode=' + mode : '');
 
   const clearAlerts = () => {
-    card.classList.remove('err', 'lost');
+    card.classList.remove('err', 'lost', 'maybe');
     card.querySelector('.q-retry')?.remove();
     card.querySelector('.q-detail')?.remove();
   };
@@ -1080,10 +1082,10 @@ function upload(file, card, mode) {
   // Stop for good (or until the person presses Retry). fail()'s Retry starts a
   // new upload with a new id; after a full disk the Retry button made in
   // xhr.onload keeps this id and continues (see retryContinues).
-  const stop = (message, retry = true, detail) => {
+  const stop = (message, retry = true, detail, kind) => {
     stopTimers();
     card.classList.remove('lost');
-    fail(card, pct, message, file, retry, detail);
+    fail(card, pct, message, file, retry, detail, stopClass(kind));
     end();
   };
 
@@ -1103,7 +1105,7 @@ function upload(file, card, mode) {
   // or give up; never send the whole file again by itself when it all went.
   const unknownUpload = () => {
     const v = onUnknown({ allBytesSent: allBytesSent({ started: st.started, allSent: st.allSent, held: st.held, loaded: st.loaded, size }), restartedAlready: st.restarted });
-    if (v === 'check') { refresh(); stop('may already be saved; check the list'); }
+    if (v === 'check') { refresh(); stop('may already be saved; check the list', true, undefined, 'check'); }
     else if (v === 'stop') stop('the server keeps forgetting this upload');
     else restartFresh('the file changed; starting again');
   };
@@ -1268,8 +1270,8 @@ const PARALLEL = 3;
 // This is for the rest: the Retry button here starts a fresh upload with a
 // new id, so it never depends on what an earlier attempt left behind. (After a
 // full disk, upload() adds its own Retry that keeps the id and continues.)
-function fail(card, pct, message, file, retry = true, detail) {
-  card.classList.add('err');
+function fail(card, pct, message, file, retry = true, detail, cls = 'err') {
+  card.classList.add(cls);
   pct.textContent = message;
   if (detail) {
     const d = document.createElement('div');

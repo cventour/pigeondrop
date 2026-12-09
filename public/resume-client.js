@@ -121,3 +121,9 @@ function makeResponseWatch(setT, clearT) {
 function retryWindowOver({ failingSince, now }) {
   return failingSince !== null && now - failingSince > RETRY_GIVE_UP_MS;
 }
+
+// Class for a card that stopped. 'check' (every byte went, the answer was
+// lost, the file may well be saved) is a warning; everything else is an error.
+function stopClass(kind) {
+  return kind === 'check' ? 'maybe' : 'err';
+}
