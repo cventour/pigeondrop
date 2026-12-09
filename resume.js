@@ -45,6 +45,10 @@ export const sidecarName = (name, id) => `${name}.${id}.part.json`;
 // The longest suffix ever added to a name.
 export const PART_SUFFIX_MAX = Buffer.byteLength('.' + 'f'.repeat(32) + '.part.json.tmp');
 export const isPartialName = (name) => /\.part(\.json(\.tmp)?)?$/i.test(name);
+// For text that reaches a log: a partial-shaped name keeps its shape but not
+// its id, which is a secret. Anything else passes through unchanged.
+export const redactId = (s) => typeof s === 'string'
+  ? s.replace(/\.[0-9a-f]{32}(?=\.part(\.json(\.tmp)?)?(\/|$))/gi, '.<id>') : s;
 export const nameTooLong = (name) => Buffer.byteLength(name) + PART_SUFFIX_MAX > 255;
 
 export function validateSidecar(o) {

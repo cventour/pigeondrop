@@ -1131,3 +1131,18 @@ test('a 507 whose client stops sending is not left draining for ever', async () 
   await brokenWriteCloses(() => '/api/upload/full-idle.bin', 'drain',
     { PIGEONDROP_TEST_ENOSPC_AFTER: '100000', UPLOAD_IDLE_MS: '500' }, 507);
 });
+
+test('refused delete, rename and mkdir never put an upload id in the activity log', async () => {
+  const s = await start();
+  const id = newId(), id2 = newId(), id3 = newId();
+  fs.writeFileSync(path.join(s.root, 'plain.txt'), 'x');
+  const post = (p, body) => s.call(p, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  assert.equal((await post('/api/delete', { target: `/big.bin.${id}.part` })).status, 400);
+  assert.equal((await post('/api/rename', { target: `/big.bin.${id}.part`, name: 'z.txt' })).status, 400);
+  assert.equal((await post('/api/rename', { target: '/plain.txt', name: `new.${id2}.part` })).status, 400);
+  assert.equal((await post('/api/mkdir', { dir: '/', name: `dir.${id3}.part` })).status, 400);
+  const log = fs.readFileSync(s.logFile, 'utf8');
+  assert.equal(s.lines().filter((l) => l.result === 'rejected').length, 4);
+  for (const x of [id, id2, id3]) assert.ok(!log.includes(x), 'id in the log');
+  assert.ok(!s.output().includes(id));
+});

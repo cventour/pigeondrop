@@ -20,7 +20,7 @@ import { once } from 'node:events';
 import { PassThrough, Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { settingsDiff } from './settings-diff.js';
-import { parseUploadQuery, partName, sidecarName, isPartialName, nameTooLong, writeSidecar, scanPartials, sweepPartials, pickEvictable, outstandingBytes, enoughSpace } from './resume.js';
+import { parseUploadQuery, partName, sidecarName, isPartialName, nameTooLong, redactId, writeSidecar, scanPartials, sweepPartials, pickEvictable, outstandingBytes, enoughSpace } from './resume.js';
 
 // Resolved, because safe() compares against this string: a relative
 // REPO_ROOT would never match an absolute resolved path, and every
@@ -300,7 +300,9 @@ function readActivity(types, limit, before) {
 // A refused request, logged as the action it tried. The path is what the
 // client asked for, shortened; it is never resolved to a host path.
 function refuse(req, res, action, code, error, fields = {}, reason = error) {
-  logActivity(req, action, { ...fields, result: 'rejected', reason });
+  const safeFields = {};
+  for (const [k, v] of Object.entries(fields)) safeFields[k] = redactId(v);
+  logActivity(req, action, { ...safeFields, result: 'rejected', reason });
   return json(res, code, { error });
 }
 const asked = (v) => typeof v === 'string' ? v.slice(0, 300) : undefined;

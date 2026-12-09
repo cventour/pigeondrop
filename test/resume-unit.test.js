@@ -10,7 +10,7 @@ import crypto from 'node:crypto';
 import {
   parseUploadQuery, partName, sidecarName, isPartialName, nameTooLong,
   validateSidecar, readSidecar, writeSidecar, scanPartials, sweepPartials,
-  PART_SUFFIX_MAX, pickEvictable, outstandingBytes, enoughSpace,
+  PART_SUFFIX_MAX, redactId, pickEvictable, outstandingBytes, enoughSpace,
 } from '../resume.js';
 
 const ID = '0123456789abcdef0123456789abcdef';
@@ -418,4 +418,15 @@ test('Retry after a 507 whose HEAD finds nothing starts a fresh upload, not "may
   // and a partial that is still there: nothing changes, resume() asks HEAD and continues
   assert.equal(rc.allBytesSent({ started: true, allSent: false, held: 0, loaded: 0, size }), false);
   assert.equal(rc.allBytesSent({ started: true, allSent: false, held: size, loaded: 0, size }), true);
+});
+
+test('redactId hides the id in partial-shaped names and leaves other text alone', () => {
+  assert.equal(redactId(`/a/big.bin.${ID}.part`), '/a/big.bin.<id>.part');
+  assert.equal(redactId(`big.bin.${ID}.part.json`), 'big.bin.<id>.part.json');
+  assert.equal(redactId(`big.bin.${ID}.part.json.tmp`), 'big.bin.<id>.part.json.tmp');
+  assert.equal(redactId(`/d.${ID}.part/x`), '/d.<id>.part/x');
+  assert.equal(redactId('/plain/name.txt'), '/plain/name.txt');
+  assert.equal(redactId(`/x.${ID}`), `/x.${ID}`);          // not partial-shaped: other rules handle it
+  assert.equal(redactId(undefined), undefined);
+  assert.equal(redactId(42), 42);
 });
