@@ -90,3 +90,34 @@ function resumedText(n) {
 function shouldWatchStall(bodyBytes) {
   return bodyBytes > 0;
 }
+
+// How long to wait for the server's answer once the last byte is sent, and for
+// a request that sends no body at all (it only asks for the result). Past it
+// the request is aborted and asked again; the server finalises idempotently.
+const RESPONSE_WAIT_MS = 60 * 1000;
+
+// Milliseconds to wait for an answer right now, or null when no watch is due:
+// while body bytes are still going out the stall watch covers the silence.
+function responseWaitMs({ bodyBytes, uploadDone }) {
+  return bodyBytes <= 0 || uploadDone ? RESPONSE_WAIT_MS : null;
+}
+
+// One response watch per request. arm() starts the clock (re-arming replaces
+// it); answer() cancels it, so a late expiry can never abort a good answer.
+function makeResponseWatch(setT, clearT) {
+  let timer = null;
+  return {
+    arm(ms, onExpire) {
+      if (ms === null) return;
+      clearT(timer);
+      timer = setT(() => { timer = null; onExpire(); }, ms);
+    },
+    answer() { clearT(timer); timer = null; },
+    pending() { return timer !== null; },
+  };
+}
+
+// True once a connection has been failing for longer than the retry window.
+function retryWindowOver({ failingSince, now }) {
+  return failingSince !== null && now - failingSince > RETRY_GIVE_UP_MS;
+}

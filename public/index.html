@@ -1052,6 +1052,7 @@ function upload(file, card, mode) {
   };
   const stopTimers = () => {
     clearTimeout(st.timer); clearInterval(st.tick); clearTimeout(st.stall);
+    if (st.watch) st.watch.answer();
     st.timer = st.tick = st.stall = null; waiting.delete(st);
   };
   const draw = (loaded) => {
@@ -1124,7 +1125,7 @@ function upload(file, card, mode) {
       card.append(b);
     };
     st.resumeNow = () => { stopTimers(); clearAlerts(); resume(); };
-    if (Date.now() - st.failingSince > RETRY_GIVE_UP_MS) {
+    if (retryWindowOver({ failingSince: st.failingSince, now: Date.now() })) {
       // Automatic retries are over; Retry now does what Resume now does.
       pct.textContent = label + ' · gave up retrying';
       card.classList.add('err');
@@ -1174,7 +1175,13 @@ function upload(file, card, mode) {
     draw(0);
     if (empty) { pct.textContent = scanOn ? 'scanning…' : 'finishing…'; if (st.resumes) note.textContent = resumedText(st.resumes) + ' · all ' + fmtSize(size) + ' is on the server'; }
 
-    let stalled = false;
+    // No answer within a minute of the last byte (or of an empty-body request):
+    // abort and ask again. The server finalises idempotently, so the retry is
+    // an empty PUT at offset = size that re-attaches or returns the stored result.
+    let stalled = false, noAnswer = false;
+    const watch = st.watch = makeResponseWatch(setTimeout, clearTimeout);
+    const armAnswer = (uploadDone) => watch.arm(responseWaitMs({ bodyBytes: size - offset, uploadDone }), () => { noAnswer = true; xhr.abort(); });
+    if (empty && resuming) st.allSent = true;   // every byte is already on the server
     const armStall = () => {
       clearTimeout(st.stall);
       st.stall = setTimeout(() => { stalled = true; xhr.abort(); }, STALL_MS);
@@ -1190,15 +1197,17 @@ function upload(file, card, mode) {
       if (st.xhr !== xhr) return;
       clearTimeout(st.stall); st.stall = null;
       st.allSent = true;
+      armAnswer(true);
       if (scanOn) { pct.textContent = 'scanning…'; saved.style.width = '0%'; bar.style.left = '0%'; bar.style.width = '100%'; }
     };
     const lostConnection = () => {
       if (st.xhr !== xhr) return;
-      fault(stalled ? 'connection stalled' : 'connection lost');
+      fault(noAnswer ? 'no answer from the server' : stalled ? 'connection stalled' : 'connection lost');
     };
     xhr.onerror = xhr.onabort = xhr.ontimeout = lostConnection;
     xhr.onload = async () => {
       if (st.xhr !== xhr) return;
+      watch.answer();
       let j = {};
       try { j = JSON.parse(xhr.responseText); } catch {}
       if (xhr.status === 200) { succeed(j); return; }
@@ -1239,6 +1248,7 @@ function upload(file, card, mode) {
       }
     };
     if (shouldWatchStall(size - offset)) armStall();
+    armAnswer(false);                          // only arms for an empty body
     xhr.send(file.slice(offset));
   };
 

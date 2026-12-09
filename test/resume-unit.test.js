@@ -291,7 +291,8 @@ test('scanPartials leaves upper-case .PART files alone: only lower-case new-styl
 const rc = {};
 vm.runInNewContext(fs.readFileSync(path.join(import.meta.dirname, '..', 'public', 'resume-client.js'), 'utf8')
   + ';this.newUploadId = newUploadId; this.backoffDelay = backoffDelay; this.RETRY_GIVE_UP_MS = RETRY_GIVE_UP_MS;'
-  + 'this.classifyFailure = classifyFailure; this.onMismatch = onMismatch; this.resumedText = resumedText; this.shouldWatchStall = shouldWatchStall; this.onUnknown = onUnknown; this.countsAsResume = countsAsResume; this.retryContinues = retryContinues; this.allBytesSent = allBytesSent; this.retryReset = retryReset;', rc);
+  + 'this.classifyFailure = classifyFailure; this.onMismatch = onMismatch; this.resumedText = resumedText; this.shouldWatchStall = shouldWatchStall; this.onUnknown = onUnknown; this.countsAsResume = countsAsResume; this.retryContinues = retryContinues; this.allBytesSent = allBytesSent; this.retryReset = retryReset;'
+  + 'this.RESPONSE_WAIT_MS = RESPONSE_WAIT_MS; this.responseWaitMs = responseWaitMs; this.makeResponseWatch = makeResponseWatch; this.retryWindowOver = retryWindowOver;', rc);
 
 test('newUploadId: 32 lowercase hex from 16 bytes of the given source', () => {
   let asked = 0;
@@ -447,4 +448,56 @@ test('scanPartials deletes only its own stale sidecar temp files', async () => {
   assert.ok(!fs.existsSync(path.join(root, 'sub', `y.bin.${ID2}.part.json.tmp`)));
   assert.deepEqual(removed.sort(), ['/sub/y.bin', '/x']);
   fs.rmSync(root, { recursive: true });
+});
+
+// A fake clock: timers fire only when the test advances time.
+function fakeClock() {
+  let now = 0, next = 1; const timers = new Map();
+  return {
+    setT: (fn, ms) => { const id = next++; timers.set(id, { at: now + ms, fn }); return id; },
+    clearT: (id) => { timers.delete(id); },
+    tick(ms) { now += ms; for (const [id, t] of [...timers]) if (t.at <= now) { timers.delete(id); t.fn(); } },
+  };
+}
+
+test('responseWaitMs: armed for an empty body or once the body is sent, not while sending', () => {
+  assert.equal(rc.RESPONSE_WAIT_MS, 60000);
+  assert.equal(rc.responseWaitMs({ bodyBytes: 0, uploadDone: false }), 60000);
+  assert.equal(rc.responseWaitMs({ bodyBytes: 500, uploadDone: true }), 60000);
+  assert.equal(rc.responseWaitMs({ bodyBytes: 500, uploadDone: false }), null);
+});
+
+test('response watch: expires after the wait, and an answer cancels it', () => {
+  const c = fakeClock(); const w = rc.makeResponseWatch(c.setT, c.clearT);
+  let expired = 0;
+  w.arm(rc.responseWaitMs({ bodyBytes: 0, uploadDone: false }), () => expired++);
+  assert.equal(w.pending(), true);
+  c.tick(59999); assert.equal(expired, 0);
+  c.tick(1); assert.equal(expired, 1); assert.equal(w.pending(), false);
+  w.arm(60000, () => expired++);
+  c.tick(30000); w.answer(); c.tick(120000);
+  assert.equal(expired, 1);
+  w.arm(null, () => expired++);                 // nothing due: nothing armed
+  assert.equal(w.pending(), false);
+  c.tick(120000); assert.equal(expired, 1);
+});
+
+test('repeated response timeouts back off and give up after the 30-minute window', () => {
+  const c = fakeClock(); const w = rc.makeResponseWatch(c.setT, c.clearT);
+  let now = 0, failingSince = null, attempt = 0, gaveUp = false; const waits = [];
+  const expire = () => {
+    if (failingSince === null) failingSince = now;
+    if (rc.retryWindowOver({ failingSince, now })) { gaveUp = true; return; }
+    const d = rc.backoffDelay(attempt++, () => 0); waits.push(d);
+    now += d; c.tick(d);                          // wait out the backoff, then ask again
+    w.arm(rc.responseWaitMs({ bodyBytes: 0, uploadDone: false }), () => { now += 60000; expire(); });
+  };
+  w.arm(60000, () => { now += 60000; expire(); });
+  c.tick(60000);
+  for (let i = 0; i < 100 && !gaveUp; i++) c.tick(60000);
+  assert.deepEqual(waits.slice(0, 6), [2000, 4000, 8000, 16000, 32000, 60000]);
+  assert.equal(gaveUp, true);
+  assert.equal(rc.retryWindowOver({ failingSince: null, now: 1e12 }), false);
+  assert.equal(rc.retryWindowOver({ failingSince: 0, now: 30 * 60 * 1000 }), false);
+  assert.equal(rc.retryWindowOver({ failingSince: 0, now: 30 * 60 * 1000 + 1 }), true);
 });
