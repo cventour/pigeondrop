@@ -655,11 +655,12 @@ async function uploadHead(req, res, rel, q) {
   const full = safe(rel);
   pruneResults();
   const e = q.id && partials.get(q.id);
+  const state = (v) => ({ 'x-upload-state': v });
   if (!e && q.id && full) {
     // Finished already: say so, so a lost answer is not followed by a second copy.
     const done = results.get(q.id);
     if (done && done.path === relPath(full) && done.size === q.size && done.lastModified === q.lastModified) {
-      return end(200, { 'x-upload-offset': String(done.size) });
+      return end(200, { 'x-upload-offset': String(done.size), ...state('saved') });
     }
   }
   if (!e || !full) return end(404);
@@ -667,8 +668,10 @@ async function uploadHead(req, res, rel, q) {
   if (partials.get(q.id) !== e || e.meta.path !== relPath(full)
       || e.meta.size !== q.size || e.meta.lastModified !== q.lastModified) return end(404);
   try {
-    const held = finishing.has(e.id) ? e.meta.size : (await fsp.stat(e.part)).size;
-    end(200, { 'x-upload-offset': String(held) });
+    const fin = finishing.has(e.id);
+    const held = fin ? e.meta.size : (await fsp.stat(e.part)).size;
+    // All bytes held but the finish not started is still open: the next PUT starts it.
+    end(200, { 'x-upload-offset': String(held), ...state(fin ? 'scanning' : 'open') });
   } catch { end(404); }
 }
 
