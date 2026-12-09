@@ -806,23 +806,54 @@ const UPLOAD_IDLE_MS = Number(process.env.UPLOAD_IDLE_MS) || 120e3;
 const diskFull = (err) => !!err && (err.code === 'ENOSPC' || err.code === 'EDQUOT');
 const DISK_FULL = { error: 'not enough free disk space' };
 
-// TEST ONLY: PIGEONDROP_TEST_ENOSPC_AFTER=<bytes>, read once at startup, makes
-// every upload write fail with ENOSPC after that many bytes of a request, so
-// the tests can fill a "disk" without filling one. Unset in production, where
-// this returns null and the write path is untouched.
-const TEST_ENOSPC_AFTER = process.env.PIGEONDROP_TEST_ENOSPC_AFTER === undefined ? null : Number(process.env.PIGEONDROP_TEST_ENOSPC_AFTER);
+// TEST ONLY, read once at startup: make every upload write fail after N bytes
+// of a request, so the tests need no real full or broken disk.
+//   PIGEONDROP_TEST_ENOSPC_AFTER=<bytes>        fails with ENOSPC
+//   PIGEONDROP_TEST_WRITE_ERROR=<CODE>:<bytes>  fails with that error code
+// Unset, empty or malformed values are inert. In production testFault() returns
+// null and the write path is untouched.
+const TEST_FAULT = (() => {
+  const n = Number(process.env.PIGEONDROP_TEST_ENOSPC_AFTER);
+  if (process.env.PIGEONDROP_TEST_ENOSPC_AFTER && Number.isFinite(n) && n > 0) return { code: 'ENOSPC', after: n };
+  const m = /^([A-Z][A-Z0-9]+):(\d+)$/.exec(process.env.PIGEONDROP_TEST_WRITE_ERROR || '');
+  return m && Number(m[2]) > 0 ? { code: m[1], after: Number(m[2]) } : null;
+})();
 function testEnospc() {
-  if (TEST_ENOSPC_AFTER === null) return null;
+  if (!TEST_FAULT) return null;
   let n = 0;
   return new Transform({
     transform(c, _e, cb) {
-      if (n + c.length <= TEST_ENOSPC_AFTER) { n += c.length; return cb(null, c); }
-      const keep = Math.max(0, TEST_ENOSPC_AFTER - n);
-      n = TEST_ENOSPC_AFTER;
+      if (n + c.length <= TEST_FAULT.after) { n += c.length; return cb(null, c); }
+      const keep = Math.max(0, TEST_FAULT.after - n);
+      n = TEST_FAULT.after;
       this.push(c.subarray(0, keep));
-      cb(Object.assign(new Error('no space left on device'), { code: 'ENOSPC' }));
+      cb(Object.assign(new Error('injected write error ' + TEST_FAULT.code), { code: TEST_FAULT.code }));
     },
   });
+}
+
+// After a refusal that stops reading the body (507, 413): read and discard the
+// rest so the answer can be read, but never for longer than the idle limit
+// without bytes, and not at all for a body that is already over.
+function drain(req, res) {
+  req.resume();
+  if (req.complete) return;
+  const arm = () => { if (!req.complete) req.setTimeout(UPLOAD_IDLE_MS, () => req.destroy()); };
+  arm();
+  res.once('finish', arm);           // Node swaps in its keep-alive timer when the answer is sent
+  req.once('end', () => req.setTimeout(0));
+}
+
+// A write failed for another reason: say so, then close the connection, with
+// its unread body, instead of leaving it open for ever.
+function failAndClose(req, res, body) {
+  if (!res.headersSent && !res.destroyed) {
+    res.setHeader('connection', 'close');
+    json(res, 500, body);
+  }
+  const close = () => req.destroy();
+  if (res.writableFinished || res.destroyed) close(); else res.once('finish', close);
+  setTimeout(close, 5000).unref();   // a client that never reads the answer
 }
 
 // Cuts the request if the body stalls. Only armed while the server is waiting
@@ -868,17 +899,17 @@ async function receive(req, res, entry, rec, offset, send) {
     await saveMeta(entry).catch(() => {});
   } finally { rec.resolveClosed(); }
 
-  if (over) { req.resume(); logActivity(req, 'upload', { path: meta.path, result: 'rejected', reason: 'too much data' }); return json(res, 413, { error: 'too much data' }); }
+  if (over) { drain(req, res); logActivity(req, 'upload', { path: meta.path, result: 'rejected', reason: 'too much data' }); return json(res, 413, { error: 'too much data' }); }
   if (diskFull(failed)) {
     // What was written stays: the upload continues from it once there is room.
-    req.resume();
+    drain(req, res);
     logActivity(req, 'upload', { path: meta.path, result: 'rejected', reason: DISK_FULL.error });
     return json(res, 507, DISK_FULL);
   }
   if (failed) {
     // The client is gone (or about to be): nothing to tell it, and what
     // arrived stays for the next try.
-    if (!res.headersSent && !res.destroyed) json(res, 500, { error: 'upload failed' });
+    if (failed.message !== 'connection closed') return failAndClose(req, res, { error: 'upload failed' });
     return;
   }
   send(await finalise(entry, req));
@@ -1043,11 +1074,11 @@ async function upload(req, res, rel, q) {
   } catch (err) {
     await fsp.rm(tmp, { force: true });
     if (diskFull(err)) {
-      req.resume();
+      drain(req, res);
       logActivity(req, 'upload', { path: relPath(full), result: 'rejected', reason: DISK_FULL.error });
       return json(res, 507, DISK_FULL);
     }
-    json(res, 500, { error: String(err.message || err) });
+    failAndClose(req, res, { error: String(err.message || err) });
   }
 }
 

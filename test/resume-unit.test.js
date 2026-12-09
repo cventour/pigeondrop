@@ -291,7 +291,7 @@ test('scanPartials leaves upper-case .PART files alone: only lower-case new-styl
 const rc = {};
 vm.runInNewContext(fs.readFileSync(path.join(import.meta.dirname, '..', 'public', 'resume-client.js'), 'utf8')
   + ';this.newUploadId = newUploadId; this.backoffDelay = backoffDelay; this.RETRY_GIVE_UP_MS = RETRY_GIVE_UP_MS;'
-  + 'this.classifyFailure = classifyFailure; this.onMismatch = onMismatch; this.resumedText = resumedText; this.shouldWatchStall = shouldWatchStall; this.onUnknown = onUnknown; this.countsAsResume = countsAsResume; this.retryContinues = retryContinues;', rc);
+  + 'this.classifyFailure = classifyFailure; this.onMismatch = onMismatch; this.resumedText = resumedText; this.shouldWatchStall = shouldWatchStall; this.onUnknown = onUnknown; this.countsAsResume = countsAsResume; this.retryContinues = retryContinues; this.allBytesSent = allBytesSent; this.retryReset = retryReset;', rc);
 
 test('newUploadId: 32 lowercase hex from 16 bytes of the given source', () => {
   let asked = 0;
@@ -405,4 +405,17 @@ test('retryContinues: a full disk keeps the upload id, so Retry continues from t
   assert.equal(rc.retryContinues({ status: 507 }), true);
   for (const status of [400, 404, 409, 413, 422, 429, 500, 502, 503]) assert.equal(rc.retryContinues({ status }), false, String(status));
   assert.equal(rc.classifyFailure({ status: 507 }), 'fatal');
+});
+
+test('Retry after a 507 whose HEAD finds nothing starts a fresh upload, not "may already be saved"', () => {
+  const size = 5000;
+  // the 507 came on the first PUT: the body was drained, so everything counted as sent
+  const st = { started: true, allSent: true, held: 0, loaded: size, restarted: true };
+  assert.equal(rc.onUnknown({ allBytesSent: rc.allBytesSent({ ...st, size }), restartedAlready: st.restarted }), 'check');   // without the reset
+  Object.assign(st, rc.retryReset());
+  const v = rc.onUnknown({ allBytesSent: rc.allBytesSent({ ...st, size }), restartedAlready: st.restarted });
+  assert.equal(v, 'restart');
+  // and a partial that is still there: nothing changes, resume() asks HEAD and continues
+  assert.equal(rc.allBytesSent({ started: true, allSent: false, held: 0, loaded: 0, size }), false);
+  assert.equal(rc.allBytesSent({ started: true, allSent: false, held: size, loaded: 0, size }), true);
 });

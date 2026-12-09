@@ -1076,8 +1076,9 @@ function upload(file, card, mode) {
     end();
   };
 
-  // Stop for good (or until the person presses Retry). Retry starts afresh,
-  // except after a full disk, which continues (see retryContinues).
+  // Stop for good (or until the person presses Retry). fail()'s Retry starts a
+  // new upload with a new id; after a full disk the Retry button made in
+  // xhr.onload keeps this id and continues (see retryContinues).
   const stop = (message, retry = true, detail) => {
     stopTimers();
     card.classList.remove('lost');
@@ -1100,7 +1101,7 @@ function upload(file, card, mode) {
   // The server does not know this upload. Decide whether to look, start over,
   // or give up; never send the whole file again by itself when it all went.
   const unknownUpload = () => {
-    const v = onUnknown({ allBytesSent: st.started && (st.allSent || st.held + st.loaded >= size), restartedAlready: st.restarted });
+    const v = onUnknown({ allBytesSent: allBytesSent({ started: st.started, allSent: st.allSent, held: st.held, loaded: st.loaded, size }), restartedAlready: st.restarted });
     if (v === 'check') { refresh(); stop('may already be saved; check the list'); }
     else if (v === 'stop') stop('the server keeps forgetting this upload');
     else restartFresh('the file changed; starting again');
@@ -1228,7 +1229,7 @@ function upload(file, card, mode) {
         fail(card, pct, j.error || 'failed', file, false);
         const b = document.createElement('button');
         b.className = 'q-retry'; b.textContent = 'Retry';
-        b.onclick = () => new Promise((r) => { st.finish = r; st.allSent = false; clearAlerts(); resume(); }).then(refresh);
+        b.onclick = () => new Promise((r) => { st.finish = r; Object.assign(st, retryReset()); clearAlerts(); resume(); }).then(refresh);
         card.append(b);
         end();
       } else {
@@ -1255,7 +1256,8 @@ const PARALLEL = 3;
 // An upload that fails for a reason a retry could fix (a lost connection) is
 // retried by upload() itself and continues from the partial the server kept.
 // This is for the rest: the Retry button here starts a fresh upload with a
-// new id, so it never depends on what an earlier attempt left behind.
+// new id, so it never depends on what an earlier attempt left behind. (After a
+// full disk, upload() adds its own Retry that keeps the id and continues.)
 function fail(card, pct, message, file, retry = true, detail) {
   card.classList.add('err');
   pct.textContent = message;

@@ -1089,3 +1089,45 @@ test('disk full during a plain upload answers 507 and leaves nothing behind', as
   const rej = s.lines().filter((l) => l.action === 'upload' && l.result === 'rejected');
   assert.deepEqual(rej.map((l) => l.reason), ['not enough free disk space']);
 });
+
+// A write error that is not "disk full" answers 500 and then closes the
+// connection, with its unread body, instead of leaving it open for ever.
+async function brokenWriteCloses(p, where, env = { PIGEONDROP_TEST_WRITE_ERROR: 'EIO:100000' }, expect = 500) {
+  const s = await start(env);
+  const total = 3 * MB;
+  const seen = await new Promise((resolve) => {
+    const out = { status: null, closed: false };
+    const req = http.request({ host: '127.0.0.1', port: s.port, method: 'PUT', agent: new http.Agent({ keepAlive: true }), path: p(s),
+      headers: { 'user-agent': UA, 'content-length': total } }, (res) => { out.status = res.statusCode; res.resume(); });
+    req.on('error', () => {});
+    req.on('close', () => { out.closed = true; resolve(out); });
+    req.on('socket', (sock) => sock.on('close', () => { out.closed = true; resolve(out); }));
+    req.write(crypto.randomBytes(MB));                    // the rest never comes
+    setTimeout(() => resolve(out), 3000);
+  });
+  assert.equal(seen.status, expect, where);
+  assert.equal(seen.closed, true, where + ': the connection is closed, not left open');
+  const t0 = Date.now();
+  s.proc.kill('SIGTERM');
+  await exited(s);
+  assert.ok(Date.now() - t0 < 2500, 'SIGTERM drains promptly');
+}
+
+test('a write error mid-body (resumable) gets its answer and the connection is closed', async () => {
+  await brokenWriteCloses((s) => `/api/upload/eio.bin${query(newId(), 3 * MB, 1700000000000)}`, 'resumable');
+});
+
+test('a write error mid-body (plain) gets its answer and the connection is closed', async () => {
+  await brokenWriteCloses(() => '/api/upload/eio-plain.bin', 'plain');
+});
+
+test('an empty or malformed test fault knob is inert', async () => {
+  const s = await start({ PIGEONDROP_TEST_ENOSPC_AFTER: '', PIGEONDROP_TEST_WRITE_ERROR: 'nonsense' });
+  const r = await s.put('/inert.bin', crypto.randomBytes(1000));
+  assert.equal(r.status, 200);
+});
+
+test('a 507 whose client stops sending is not left draining for ever', async () => {
+  await brokenWriteCloses(() => '/api/upload/full-idle.bin', 'drain',
+    { PIGEONDROP_TEST_ENOSPC_AFTER: '100000', UPLOAD_IDLE_MS: '500' }, 507);
+});

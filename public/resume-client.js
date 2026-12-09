@@ -44,6 +44,19 @@ function retryContinues({ status }) {
   return status === 507;
 }
 
+// What the browser believes about the bytes of an upload once a person presses
+// Retry after a full disk: the server drained the body, so nothing says the file
+// went through. Start from what HEAD reports, and allow one restart again.
+function retryReset() {
+  return { allSent: false, loaded: 0, held: 0, restarted: false };
+}
+
+// True when every byte is known to have been sent (so a missing upload most
+// likely finished and only the answer was lost).
+function allBytesSent({ started, allSent, held, loaded, size }) {
+  return started && (allSent || held + loaded >= size);
+}
+
 // After a 409 mismatch the browser asks again how much the server holds. Carry
 // on from there once, if it really is a different amount; otherwise start over.
 function onMismatch({ heldBefore, headStatus, headHeld, alreadyRetried }) {
