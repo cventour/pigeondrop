@@ -17,7 +17,7 @@ import net from 'node:net';
 import tls from 'node:tls';
 import zlib from 'node:zlib';
 import { once } from 'node:events';
-import { Readable, Transform } from 'node:stream';
+import { PassThrough, Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { settingsDiff } from './settings-diff.js';
 import { parseUploadQuery, partName, sidecarName, isPartialName, nameTooLong, writeSidecar, scanPartials, sweepPartials, pickEvictable, outstandingBytes, enoughSpace } from './resume.js';
@@ -796,6 +796,20 @@ async function nearest(dir) {
   }
 }
 
+// An upload request that sends no body bytes for this long is cut; what arrived
+// is kept, as with any dropped connection. There is no limit on the total time
+// of a request, so a slow link can send a large file. UPLOAD_IDLE_MS exists
+// only so the tests need not wait two minutes.
+const UPLOAD_IDLE_MS = Number(process.env.UPLOAD_IDLE_MS) || 120e3;
+
+// Cuts the request if the body stalls. Only armed while the server is waiting
+// for body bytes: call the returned function once the body has ended, so a
+// long scan afterwards is never mistaken for silence.
+function watchIdle(req) {
+  req.setTimeout(UPLOAD_IDLE_MS, () => req.destroy());
+  return () => req.setTimeout(0);
+}
+
 // Appends the body to the .part. It never truncates, and never writes more
 // than the file still lacks. A failed or dropped request keeps what arrived.
 async function receive(req, res, entry, rec, offset, send) {
@@ -816,11 +830,13 @@ async function receive(req, res, entry, rec, offset, send) {
   // the request down on an error, and with it the socket the 413 must go to.
   req.on('close', () => { if (!req.complete) count.destroy(new Error('connection closed')); });
   if (req.destroyed && !req.complete) count.destroy(new Error('connection closed'));
+  const bodyDone = watchIdle(req);
   req.pipe(count);
   try { await pipeline(count, ws); }
   catch (err) { failed = err; }
   await wsClosed;
   req.unpipe(count);
+  bodyDone();
 
   try {
     if (active.get(id) === rec) active.delete(id);
@@ -955,7 +971,14 @@ async function upload(req, res, rel, q) {
   // the same reason: a file under scrutiny is never visible under its name.
   const tmp = full + '.part';
   try {
-    await pipeline(req, fs.createWriteStream(tmp));
+    // Piped by hand: pipeline() would tear the request down on an error.
+    const body = new PassThrough();
+    req.on('close', () => { if (!req.complete) body.destroy(new Error('connection closed')); });
+    if (req.destroyed && !req.complete) body.destroy(new Error('connection closed'));
+    const bodyDone = watchIdle(req);
+    req.pipe(body);
+    try { await pipeline(body, fs.createWriteStream(tmp)); }
+    finally { req.unpipe(body); bodyDone(); }
 
     const cfg = settings.icap;
     let scan = 'off', note;
@@ -1411,6 +1434,10 @@ setInterval(() => {
     .catch(() => {});
 }, SWEEP_MS).unref();
 
+// Node's default cuts every request, uploads included, five minutes after it
+// starts, however well it is going. Uploads are bounded by going idle instead
+// (watchIdle); slow or missing headers are still cut by headersTimeout.
+server.requestTimeout = 0;
 server.listen(PORT, HOST, () => {
   console.log(`${TITLE} — serving ${ROOT} on http://${HOST}:${PORT}`);
 });

@@ -562,6 +562,11 @@ ending in `.part`, `.part.json` or `.part.json.tmp` (any case), or in a
 32-character hex id, are refused so they cannot collide with these files, and
 so are names too long to carry the partial suffix (over about 208 bytes).
 
+There is no time limit on an upload as a whole, so a slow link can still send a
+large file. An upload that sends no data at all for two minutes is cut, and
+what had arrived is kept so it can resume. The wait for the scanner after the
+last byte does not count.
+
 If you upgrade a folder that already holds files or folders named `*.part` or
 `*.part.json` (any case), they are now hidden. They cannot be downloaded,
 renamed or deleted from the page; remove them on the server if you want them

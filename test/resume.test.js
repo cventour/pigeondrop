@@ -966,3 +966,91 @@ test('two first PUTs at the cap at once never exceed it and never evict the same
   assert.equal((s.output().match(/evicted idle partial upload/g) || []).length, 1);
   for (const q of open) q.destroy();
 });
+
+// --- no total limit on a request; idle uploads are cut -----------------------
+
+test('the server has no total request limit but still bounds slow headers', async () => {
+  const probe = path.join(os.tmpdir(), `pd-probe-${process.pid}-${Date.now()}.json`);
+  const s = await start({ PROBE_FILE: probe, NODE_OPTIONS: `--import ${path.join(import.meta.dirname, 'support', 'probe-timeouts.mjs')}` });
+  const p = JSON.parse(fs.readFileSync(probe, 'utf8'));
+  fs.rmSync(probe, { force: true });
+  assert.equal(p.requestTimeout, 0);
+  assert.ok(p.headersTimeout > 0 && p.headersTimeout <= 60000, `headersTimeout ${p.headersTimeout}`);
+  void s;
+});
+
+// Sends `chunks` pieces of `buf` with `gap` ms between them as one PUT.
+function trickle(s, p, buf, chunks, gap, { stopAt = null } = {}) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port: s.port, method: 'PUT', agent: false, path: p,
+      headers: { 'user-agent': UA, 'content-length': buf.length } }, (res) => {
+      const c = []; res.on('data', (d) => c.push(d));
+      res.on('end', () => { const text = Buffer.concat(c).toString(); let j = null; try { j = JSON.parse(text); } catch {} resolve({ status: res.statusCode, json: j, text }); });
+    });
+    req.on('error', reject);
+    const step = Math.ceil(buf.length / chunks);
+    let i = 0;
+    const next = () => {
+      if (i >= buf.length) return req.end();
+      if (stopAt !== null && i >= stopAt) return;          // go silent, keep the socket open
+      req.write(buf.subarray(i, i + step)); i += step;
+      setTimeout(next, gap);
+    };
+    next();
+  });
+}
+
+test('an upload that keeps trickling for longer than the idle limit still succeeds', async () => {
+  const s = await start({ UPLOAD_IDLE_MS: '500' });
+  const buf = crypto.randomBytes(8000), id = newId(), lm = 1700000000000;
+  const t0 = Date.now();
+  const r = await trickle(s, `/api/upload/slow.bin${query(id, buf.length, lm)}`, buf, 6, 250);
+  assert.ok(Date.now() - t0 > 1000, 'took longer than the idle limit');
+  assert.equal(r.status, 200, r.text);
+  assert.equal(sha(fs.readFileSync(path.join(s.root, 'slow.bin'))), sha(buf));
+  const r2 = await trickle(s, '/api/upload/slow2.bin', buf, 6, 250);       // plain, no id
+  assert.equal(r2.status, 200, r2.text);
+  assert.equal(sha(fs.readFileSync(path.join(s.root, 'slow2.bin'))), sha(buf));
+});
+
+test('a body that goes silent is cut; the partial is kept and the upload resumes', async () => {
+  const s = await start({ UPLOAD_IDLE_MS: '500' });
+  const buf = crypto.randomBytes(3 * MB), id = newId(), lm = 1700000000000;
+  const req = await dropAfter(s, 'idle.bin', id, buf, lm, 0, MB, { keepOpen: true });
+  const closed = await Promise.race([new Promise((r) => req.on('close', () => r(true))), sleep(2500).then(() => false)]);
+  assert.equal(closed, true, 'the server cut the idle connection');
+  const h = await held(s, 'idle.bin', id, buf.length, lm);
+  assert.equal(h, MB);
+  const r = await putRaw(s, 'idle.bin', id, buf.subarray(h), lm, { offset: h });
+  assert.equal(r.status, 200, r.text);
+  assert.equal(sha(fs.readFileSync(path.join(s.root, 'idle.bin'))), sha(buf));
+  assert.deepEqual(leftovers(s), []);
+});
+
+test('a plain upload that goes silent is cut and leaves nothing behind', async () => {
+  const s = await start({ UPLOAD_IDLE_MS: '500' });
+  const buf = crypto.randomBytes(100000);
+  const p = trickle(s, '/api/upload/plain-idle.bin', buf, 10, 20, { stopAt: 30000 });
+  p.catch(() => {});
+  await sleep(1800);
+  assert.ok(!fs.existsSync(path.join(s.root, 'plain-idle.bin')));
+  assert.deepEqual(leftovers(s), []);
+  const ok = await s.put('/ok.bin', buf);
+  assert.equal(ok.status, 200);
+});
+
+test('a long scan after the last byte is not cut by the idle limit', async () => {
+  const ic = await recordingIcap(1500);
+  const s = await start({ UPLOAD_IDLE_MS: '500' });
+  await scanner(s, ic.port);
+  const buf = crypto.randomBytes(20000), id = newId(), lm = 1700000000000;
+  const first = putRaw(s, 'scan.bin', id, buf, lm);
+  await sleep(400);
+  // while it scans, the empty-body PUT waits on the same scan
+  const second = putRaw(s, 'scan.bin', id, Buffer.alloc(0), lm, { offset: buf.length });
+  const [a, b] = await Promise.all([first, second]);
+  assert.equal(a.status, 200, a.text);
+  assert.equal(b.status, 200, b.text);
+  assert.equal(a.json.scan, 'clean');
+  assert.equal(sha(fs.readFileSync(path.join(s.root, 'scan.bin'))), sha(buf));
+});
