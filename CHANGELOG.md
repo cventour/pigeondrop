@@ -1,5 +1,13 @@
 # What's new
 
+## v1.9.0 — 9 December 2026
+
+- New: **Uploads resume.** If the connection drops partway through a big upload, Pigeondrop keeps what it already received and carries on from there instead of starting again. The upload shows when the connection was lost and when it will try again, and you can press Resume now.
+- New: **The activity log says when an upload was resumed.** The entry shows how many times the upload had to carry on after a dropped connection.
+- Changed: **Unfinished uploads are kept for a day.** After that they are removed. They never show in the file list, search or zip downloads.
+- Changed: **Names ending in .part or .part.json are kept for unfinished uploads.** Files with such names can no longer be uploaded, and any already in the folder are hidden from the page.
+- Changed: **Before you upgrade, check for files named *.part.** Files ending in .part are removed when Pigeondrop starts, as before, and files ending in .part.json are now hidden from the page. Move or rename any you want to keep.
+
 ## v1.8.0 — 16 November 2026
 
 - New: **Activity log.** Pigeondrop now keeps a record of uploads, downloads, deletes, renames and settings changes, with the time, the address and the browser they came from. Open it from the Activity button, filter it, or export it as CSV.

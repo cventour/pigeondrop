@@ -431,6 +431,8 @@ All optional, all environment variables, identical on every platform.
 | `SETTINGS_FILE` | `$STATE_DIRECTORY/settings.json` under systemd, else `settings.json` beside `server.js` (in the working directory when run through npx or a global install) | Where changes made on the Settings page are kept. Mode 600; not in the managed directory. It must be somewhere the service can write. |
 | `ACTIVITY_LOG` | on | `off` stops the [activity log](#activity-log) |
 | `ACTIVITY_LOG_MAX_BYTES` | `10485760` (10 MB) | Size at which the activity log is rotated |
+| `PARTIAL_UPLOADS_MAX` | `16` | How many unfinished [resumable uploads](#design-notes) the server holds at once. A new one is refused with 429 until another finishes or expires. |
+| `PARTIAL_TTL_HOURS` | `24` | Hours of inactivity after which an unfinished upload is removed |
 | `TRUST_PROXY` | `off` | `on` logs the last `X-Forwarded-For` address, the one your proxy added, as the client. It trusts a single proxy that you control; turn it on only behind one. |
 
 Branding is configuration rather than code, so one copy serves any deployment.
@@ -485,7 +487,7 @@ Pigeondrop appends one line to `activity.log` for each upload, download, delete,
 rename, new folder and settings change, for each upload the scanner blocked
 or could not scan, and for each request that was refused (a name already taken,
 a bad path). A download is logged when it ends, as completed or aborted with
-the bytes sent. An upload that replaced a file says so. Each line has the time, the client IP, the browser's user
+the bytes sent. An upload that replaced a file says so. An upload that was resumed after a dropped connection carries `resumed: N` when it was resumed N times, and the page shows it as "resumed N×". Each line has the time, the client IP, the browser's user
 agent and the path inside the served folder. Open it from the Activity button,
 filter it, and export it as CSV.
 
@@ -547,11 +549,56 @@ never lands in memory, and there is nothing to audit or update.
 upload progress. A large upload with no progress bar is indistinguishable from
 a hang, so XHR stays until browsers fix that.
 
-**Files upload to `<name>.part` and are renamed on completion.** An
-interrupted transfer then leaves nothing behind, rather than a truncated file
-that looks complete until something tries to use it. The ICAP scan runs on
-that `.part` file, before the rename, so a file being scanned is never
-downloadable under its real name.
+**Uploads can resume.** The page gives each upload a random id and writes
+to `<name>.<id>.part` beside the target, with a small `.part.json` sidecar. If
+the connection drops, the bytes already received are kept. The page asks the
+server how many it holds and sends the rest from there. The whole file is
+scanned once, after the last byte, and only then renamed to its real name, so
+a half-sent file never looks complete and a file being scanned is never
+downloadable. Unfinished uploads are hidden from listing, search, zips and
+every file operation, and they survive a restart. One that has seen no activity
+for `PARTIAL_TTL_HOURS` is removed; the check runs about every 15 minutes. Names
+ending in `.part`, `.part.json` or `.part.json.tmp` (any case), or in a
+32-character hex id, are refused so they cannot collide with these files, and
+so are names too long to carry the partial suffix (over about 208 bytes).
+
+There is no time limit on an upload as a whole, so a slow link can still send a
+large file. An upload that sends no data at all for two minutes is cut, and
+what had arrived is kept so it can resume. The wait for the scanner after the
+last byte does not count.
+
+If you upgrade a folder that already holds files or folders named `*.part` or
+`*.part.json` (any case), they are now hidden. They cannot be downloaded,
+renamed or deleted from the page; remove them on the server if you want them
+gone.
+
+The upload id is the only key to an unfinished upload. On plain HTTP, anyone
+who can read the network traffic can see it and could continue or interfere
+with that upload. Like the rest of the app, this is for trusted lab networks.
+
+**For scripts.** An upload without `id` works exactly as before, one `PUT` of
+the raw body to `/api/upload/<path>`, with nothing kept if it fails. To make it
+resumable, add `id` (32 hex characters), `size` and `lastModified` to the query:
+
+```
+PUT  /api/upload/<path>?id=<id>&size=<bytes>&lastModified=<ms>
+HEAD /api/upload/<path>?id=<id>&size=<bytes>&lastModified=<ms>
+PUT  /api/upload/<path>?id=<id>&size=<bytes>&lastModified=<ms>&offset=<held>
+```
+
+`HEAD` answers with `X-Upload-Offset`, the bytes held, or 404 if nothing is held.
+For a few minutes after an upload finishes it answers with the full size, so a
+client that missed the final reply can see that the file is already saved. It
+also returns `X-Upload-State`: `open`, `scanning` or `saved`. `saved` covers a
+stored blocked or failed result too, which a result request (an empty `PUT` at
+`offset` = `size`) returns as stored. A
+`HEAD` with a bad query is 400. The first `PUT` needs a `Content-Length` equal
+to `size` (411 without one). The second `PUT` sends only the bytes from
+`offset`, with a matching `Content-Length`. Without an `id`, a stray `size`,
+`lastModified` or `offset` gets 400, and so does any repeated parameter. Errors: 400 bad request, 404 unknown upload, 409 resume
+mismatch (the reply says what is `held`) or file exists, 411 no length, 413 too
+large, 429 too many unfinished uploads, 507 disk full, and 422 or 502 for a
+scan verdict.
 
 ## Licence
 

@@ -17,9 +17,10 @@ import net from 'node:net';
 import tls from 'node:tls';
 import zlib from 'node:zlib';
 import { once } from 'node:events';
-import { Readable, Transform } from 'node:stream';
+import { PassThrough, Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { settingsDiff } from './settings-diff.js';
+import { parseUploadQuery, partName, sidecarName, isPartialName, nameTooLong, redactId, writeSidecar, scanPartials, sweepPartials, pickEvictable, outstandingBytes, enoughSpace } from './resume.js';
 
 // Resolved, because safe() compares against this string: a relative
 // REPO_ROOT would never match an absolute resolved path, and every
@@ -43,6 +44,15 @@ const SETTINGS_FILE = path.resolve(process.env.SETTINGS_FILE
 // Branding is configuration, not code: one binary, any deployment.
 const TITLE = process.env.REPO_TITLE || 'Pigeondrop';
 const SUBTITLE = process.env.REPO_SUBTITLE || 'Drop files in. Take files out.';
+
+// Unfinished resumable uploads: how many the server will hold at once, and how
+// long one may sit untouched before it is cleaned up.
+const PARTIAL_MAX = Number(process.env.PARTIAL_UPLOADS_MAX) || 16;
+// A partial must have been idle this long before a new upload may evict it at
+// the cap: longer than the client's 60 s backoff plus its 30 s stall.
+// PARTIAL_EVICT_IDLE_MS is a tests-only setting, so the tests need not wait 5 minutes.
+const PARTIAL_EVICT_IDLE_MS = Number(process.env.PARTIAL_EVICT_IDLE_MS) || 5 * 60e3;
+const PARTIAL_TTL_MS = (Number(process.env.PARTIAL_TTL_HOURS) || 24) * 3600e3;
 
 // --- path safety -----------------------------------------------------------
 // Everything the client sends is untrusted. Resolve it and confirm the result
@@ -71,12 +81,34 @@ const json = (res, code, body) => {
   res.end(s);
 };
 
+// BODY_IDLE_MS is a tests-only setting (a short idle limit); anything else
+// than a positive number leaves the default.
+const BODY_IDLE_MS = Number(process.env.BODY_IDLE_MS) > 0 ? Number(process.env.BODY_IDLE_MS) : 30000;
+
+// The idle timer runs only while waiting for body bytes and is cleared when the
+// body ends (or fails), so a slow answer afterwards is never cut. Clearing
+// leaves the socket without a timer until Node's own resOnFinish gives it the
+// keep-alive timer back once the response is sent.
 async function readBody(req, limit) {
   let size = 0; const chunks = [];
-  for await (const c of req) {
-    size += c.length;
-    if (size > limit) throw new Error('body too large');
-    chunks.push(c);
+  req.setTimeout(BODY_IDLE_MS, () => req.destroy());
+  // Read by events, not for-await: leaving a for-await loop early destroys the
+  // request and its socket, and the 413 would have nowhere to go.
+  try {
+    await new Promise((resolve, reject) => {
+      const off = () => { req.off('data', onData); req.off('end', onEnd); req.off('error', onErr); req.off('close', onClose); };
+      const onData = (c) => {
+        size += c.length;
+        if (size > limit) { off(); req.pause(); return reject(Object.assign(new Error('body too large'), { status: 413 })); }
+        chunks.push(c);
+      };
+      const onEnd = () => { off(); resolve(); };
+      const onErr = (e) => { off(); reject(e); };
+      const onClose = () => { off(); if (req.complete) resolve(); else reject(new Error('connection closed')); };
+      req.on('data', onData); req.once('end', onEnd); req.once('error', onErr); req.once('close', onClose);
+    });
+  } finally {
+    if (!req.socket?.destroyed) req.setTimeout(0);
   }
   return Buffer.concat(chunks);
 }
@@ -290,10 +322,13 @@ function readActivity(types, limit, before) {
 // A refused request, logged as the action it tried. The path is what the
 // client asked for, shortened; it is never resolved to a host path.
 function refuse(req, res, action, code, error, fields = {}, reason = error) {
-  logActivity(req, action, { ...fields, result: 'rejected', reason });
+  const safeFields = {};
+  for (const [k, v] of Object.entries(fields)) safeFields[k] = redactId(v);
+  logActivity(req, action, { ...safeFields, result: 'rejected', reason });
   return json(res, code, { error });
 }
-const asked = (v) => typeof v === 'string' ? v.slice(0, 300) : undefined;
+// Redacted before it is cut, so the cut can never leave an id without its suffix.
+const asked = (v) => typeof v === 'string' ? redactId(v).slice(0, 300) : undefined;
 
 // --- ICAP ------------------------------------------------------------------
 // A minimal RFC 3507 client: one REQMOD per file, the file sent as the body of
@@ -488,7 +523,7 @@ async function list(dir) {
   const entries = await fsp.readdir(full, { withFileTypes: true });
   const out = [];
   for (const e of entries) {
-    if (e.name.startsWith('.')) continue;
+    if (e.name.startsWith('.') || isPartialName(e.name)) continue;
     let st;
     try { st = await fsp.stat(path.join(full, e.name)); } catch { continue; }
     out.push({
@@ -520,11 +555,597 @@ function freeName(dir, name) {
   return `${base} (${Date.now()})${ext}`;
 }
 
-async function upload(req, res, rel, mode) {
+// --- resumable uploads -----------------------------------------------------
+// An upload with an id is written to <name>.<id>.part beside its target, with
+// a small JSON sidecar describing it. A dropped connection leaves both in
+// place; the client asks (HEAD) how much arrived and sends the rest from there.
+// The scan and the rename happen once, on the whole file, when the last byte
+// is in. The id is a bearer secret: it never goes in the log or an error body.
+const partials = new Map();      // id -> { id, dir, name, part, json, meta, ready }
+const active = new Map();        // id -> { req, closed }: the one request writing that .part
+const finishing = new Map();     // id -> Promise<{ status, body }>: the one scan-and-rename
+const results = new Map();       // id -> { path, size, lastModified, status, body, at }
+// Tests only, read once at startup: PIGEONDROP_TEST_RESULT_KEEP_MS=<ms> shortens the
+// window; inert unless a well-formed positive integer.
+const RESULT_KEEP_MS = /^[1-9]\d{0,9}$/.test(process.env.PIGEONDROP_TEST_RESULT_KEEP_MS || '')
+  ? Number(process.env.PIGEONDROP_TEST_RESULT_KEEP_MS) : 10 * 60 * 1000;
+const sidecarChain = new Map();  // id -> Promise: sidecar writes for one id never overlap
+const locks = new Map();         // id -> Promise: one request at a time decides who writes
+
+function pruneResults() {
+  const cutoff = Date.now() - RESULT_KEEP_MS;
+  for (const [id, r] of results) if (r.at < cutoff) results.delete(id);
+}
+
+// writeSidecar uses a single temp name per file, so writes for an id queue up.
+// A write queued behind a removal is skipped rather than recreating the file.
+function saveMeta(e) {
+  const prev = sidecarChain.get(e.id) || Promise.resolve();
+  const next = prev.catch(() => {}).then(() => {
+    if (partials.get(e.id) === e) return writeSidecar(e.json, { ...e.meta });
+  });
+  sidecarChain.set(e.id, next);
+  next.catch(() => {}).then(() => { if (sidecarChain.get(e.id) === next) sidecarChain.delete(e.id); });
+  return next;
+}
+
+async function dropEntry(e, { part = true } = {}) {
+  partials.delete(e.id);
+  await sidecarChain.get(e.id)?.catch(() => {});
+  if (part) await fsp.rm(e.part, { force: true });
+  await fsp.rm(e.json, { force: true });
+  await fsp.rm(e.json + '.tmp', { force: true });
+}
+
+// First PUTs are admitted one at a time (a promise chain, no I/O but eviction).
+let admitChain = Promise.resolve();
+function admit(fn) {
+  const p = admitChain.then(fn);
+  admitChain = p.catch(() => {});
+  return p;
+}
+
+// Frees one slot at the cap by removing the oldest partial that has been idle
+// for PARTIAL_EVICT_IDLE_MS and that no live request owns (not receiving, not
+// scanning, lock free). Removal takes that upload's lock and looks again, as
+// the sweep does: a resume that arrived since the pick wins. `tried` holds
+// entries already passed over, so a lost race is not retried forever.
+// Answers whether a slot was freed.
+async function evictIdle(tried) {
+  const busy = (id) => active.has(id) || finishing.has(id) || locks.has(id);
+  for (;;) {
+    const c = pickEvictable(partials, Date.now(), PARTIAL_EVICT_IDLE_MS, busy, tried);
+    if (!c) return false;
+    tried.add(c.id);
+    const gone = await withLock(c.id, async () => {
+      const now = Date.now();
+      if (partials.get(c.id) !== c || active.has(c.id) || finishing.has(c.id)
+          || now - Math.min(c.meta.lastActivity, now) < PARTIAL_EVICT_IDLE_MS) return false;
+      try { await dropEntry(c); } catch (err) { partials.set(c.id, c); throw err; }
+      return true;
+    }).catch(() => false);
+    if (gone) { console.log(`evicted idle partial upload: ${c.meta.path}`); return true; }
+  }
+}
+
+// Bytes the other open partials are still owed: each one's sidecar size less
+// what its .part holds right now (one stat per partial, at most PARTIAL_MAX).
+// A scan in progress already has every byte; a .part not created yet holds 0.
+async function promisedBytes(selfId) {
+  const items = await Promise.all([...partials.values()].filter((o) => o.id !== selfId).map(async (o) => {
+    const size = o.meta.size;
+    if (finishing.has(o.id)) return { size, held: size };
+    try { return { size, held: (await fsp.stat(o.part)).size }; }
+    catch { return { size, held: 0 }; }
+  }));
+  return outstandingBytes(items);
+}
+
+async function withLock(id, fn) {
+  const prev = locks.get(id) || Promise.resolve();
+  let release;
+  const tail = prev.then(() => new Promise((r) => { release = r; }));
+  locks.set(id, tail);
+  await prev;
+  try { return await fn(); }
+  finally { release(); if (locks.get(id) === tail) locks.delete(id); }
+}
+
+// HEAD /api/upload/<path>?id=&size=&lastModified=: how many bytes are held.
+// Every kind of mismatch is the same empty 404, so it tells a guesser nothing.
+async function uploadHead(req, res, rel, q) {
+  const end = (code, headers = {}) => { res.writeHead(code, { 'cache-control': 'no-store', ...headers }); res.end(); };
+  const full = safe(rel);
+  pruneResults();
+  const e = q.id && partials.get(q.id);
+  const state = (v) => ({ 'x-upload-state': v });
+  if (q.id && full) {
+    // Finished already: say so, so a lost answer is not followed by a second copy.
+    // A stored result wins over a partial that is still being cleaned up.
+    const done = results.get(q.id);
+    if (done && done.path === relPath(full) && done.size === q.size && done.lastModified === q.lastModified) {
+      return end(200, { 'x-upload-offset': String(done.size), ...state('saved') });
+    }
+  }
+  if (!e || !full) return end(404);
+  await e.ready.catch(() => {});
+  if (partials.get(q.id) !== e || e.meta.path !== relPath(full)
+      || e.meta.size !== q.size || e.meta.lastModified !== q.lastModified) return end(404);
+  try {
+    const fin = finishing.has(e.id);
+    const held = fin ? e.meta.size : (await fsp.stat(e.part)).size;
+    // All bytes held but the finish not started is still open: the next PUT starts it.
+    end(200, { 'x-upload-offset': String(held), ...state(fin ? 'scanning' : 'open') });
+  } catch { end(404); }
+}
+
+async function resumable(req, res, full, name, q) {
+  const { id, size, lastModified } = q;
+  const offset = q.offset ?? 0;
+  const where = relPath(full);
+  const deny = (code, body, reason) => {
+    logActivity(req, 'upload', { path: redactId(where), result: 'rejected', reason });
+    if (code === 507) { req.resume(); return json(res, code, body); }
+    return replyAndClose(req, res, code, body);
+  };
+  const send = (r) => { if (!res.destroyed) json(res, r.status, r.body); };
+  pruneResults();
+  try {
+    const plan = await withLock(id, async () => {
+      let entry = partials.get(id);
+      let fresh = false;
+
+      // A finished upload (same id, path, size and lastModified, inside the
+      // result window) gets its stored result: for the result request
+      // (offset = size) and for a repeat from the start. Nothing is rescanned
+      // or written, and a repeat's body is not read in full.
+      const done = results.get(id);
+      if (done && done.path === where && done.size === size && done.lastModified === lastModified) {
+        if (offset === size) return { reply: { status: done.status, body: done.body } };
+        if (offset === 0) return { repeat: { status: done.status, body: done.body } };
+      }
+
+      if (!entry) {
+        if (q.offset) return { deny: [404, { error: 'unknown upload' }, 'unknown upload'] };
+
+        // First PUT of this id: today's checks, then reserve a place for it.
+        if (fs.existsSync(full) && q.mode !== 'replace' && q.mode !== 'keep') {
+          return { deny: [409, { error: 'exists', name }, 'exists'] };
+        }
+        const cl = req.headers['content-length'];
+        if (cl === undefined) return { deny: [411, { error: 'length required' }, 'length required'] };
+        if (!/^[0-9]{1,16}$/.test(cl) || Number(cl) !== size) return { deny: [400, { error: 'content length does not match size' }, 'bad content length'] };
+        const dir = path.dirname(full), now = Date.now();
+        entry = {
+          id, dir, name, part: path.join(dir, partName(name, id)), json: path.join(dir, sidecarName(name, id)),
+          meta: { v: 1, id, path: where, name, size, lastModified,
+                  mode: q.mode === 'keep' || q.mode === 'replace' ? q.mode : null,
+                  created: now, lastActivity: now, resumes: 0, state: 'open' },
+        };
+        const e = entry;
+        // Admission is one at a time: the cap check, any eviction and the
+        // registration happen together, so two first PUTs at the cap neither
+        // evict the same entry nor both slip in. Registered before anything
+        // else is awaited, so the cap counts it and a second request for the
+        // same id waits for it instead of racing it.
+        const full429 = await admit(async () => {
+          const tried = new Set();
+          while (partials.size >= PARTIAL_MAX) {
+            if (!(await evictIdle(tried))) return true;
+          }
+          partials.set(id, e);
+          e.ready = (async () => {
+            let made = false;           // only what this request created is ever removed
+            try {
+              try {
+                const st = await fsp.statfs(await nearest(dir));
+                const free = TEST_FREE_BYTES === null ? Number(st.bavail) * Number(st.bsize) : TEST_FREE_BYTES;
+                if (!enoughSpace(free, size, await promisedBytes(id))) { const err = new Error('space'); err.space = true; throw err; }
+              } catch (err) { if (err.space) throw err; }
+              try { await fsp.mkdir(dir, { recursive: true }); }
+              catch (err) { if (err.code === 'EEXIST' || err.code === 'ENOTDIR') err.badPath = true; throw err; }
+              await (await fsp.open(e.part, 'wx')).close();
+              made = true;
+              await writeSidecar(e.json, { ...e.meta });
+            } catch (err) {
+              partials.delete(id);
+              if (made) {
+                await fsp.rm(e.part, { force: true }).catch(() => {});
+                await fsp.rm(e.json, { force: true }).catch(() => {});
+              }
+              if (err.code === 'EEXIST' && !err.badPath) err.taken = true;
+              throw err;
+            }
+          })();
+          e.ready.catch(() => {});
+          return false;
+        });
+        if (full429) {
+          return { deny: [429, { error: 'too many unfinished uploads on this server; try again later' }, 'too many partial uploads'] };
+        }
+        try { await e.ready; }
+        catch (err) {
+          if (err.taken) return { deny: [404, { error: 'unknown upload' }, 'unknown upload'] };
+          if (err.badPath) return { deny: [400, { error: 'bad path' }, 'bad path'] };
+          if (err.space) return { deny: [507, { error: 'not enough free disk space' }, 'not enough free disk space'] };
+          throw err;
+        }
+        fresh = true;
+      } else {
+        await entry.ready.catch(() => {});
+        if (partials.get(id) !== entry || entry.meta.path !== where) {
+          return { deny: [404, { error: 'unknown upload' }, 'unknown upload'] };
+        }
+        // Takeover: a new request for an id replaces the old one, whose
+        // connection may be half dead and not yet noticed.
+        const prev = active.get(id);
+        if (prev) { prev.req.destroy(); await prev.closed; }
+      }
+
+      const m = entry.meta;
+      let held = 0;
+      if (!fresh) {
+        if (finishing.has(id)) held = m.size;
+        else {
+          try { held = (await fsp.stat(entry.part)).size; }
+          catch (err) {
+            if (err.code !== 'ENOENT') throw err;
+            // The file is gone but the registry still names it: forget it.
+            await dropEntry(entry, { part: false });
+            return { deny: [404, { error: 'unknown upload' }, 'unknown upload'] };
+          }
+        }
+        if (m.size !== size || m.lastModified !== lastModified) {
+          return { deny: [409, { error: 'resume mismatch', held }, 'resume mismatch'] };
+        }
+        if (finishing.has(id)) {
+          return offset === size ? { wait: finishing.get(id) }
+            : { deny: [409, { error: 'resume mismatch', held }, 'resume mismatch'] };
+        }
+        if (offset !== held) return { deny: [409, { error: 'resume mismatch', held }, 'resume mismatch'] };
+        const cl = req.headers['content-length'];
+        if (cl === undefined) return { deny: [411, { error: 'length required' }, 'length required'] };
+        if (!/^[0-9]{1,16}$/.test(cl) || Number(cl) !== size - offset) return { deny: [400, { error: 'content length does not match size' }, 'bad content length'] };
+        if (size - offset > 0) m.resumes += 1;   // asking for the result again is not a resume
+        m.lastActivity = Date.now();
+        await saveMeta(entry);
+      }
+
+      if (size - offset === 0) return { finish: finalise(entry, req) };
+      let resolveClosed;
+      const rec = { req, closed: new Promise((r) => { resolveClosed = r; }), resolveClosed };
+      active.set(id, rec);
+      return { receive: entry, rec };
+    });
+
+    if (plan.deny) return deny(...plan.deny);
+    if (plan.reply) { req.resume(); return send(plan.reply); }
+    if (plan.repeat) {
+      logActivity(req, 'upload', { path: redactId(where), result: 'rejected', reason: 'repeat of a finished upload' });
+      return replyAndClose(req, res, plan.repeat.status, plan.repeat.body);
+    }
+    if (plan.wait || plan.finish) { req.resume(); return send(await (plan.wait || plan.finish)); }
+    return await receive(req, res, plan.receive, plan.rec, offset, send);
+  } catch {
+    req.resume();
+    if (!res.headersSent) json(res, 500, { error: 'upload failed' });
+  }
+}
+
+// The deepest existing folder of a path: statfs needs one that exists.
+async function nearest(dir) {
+  for (let d = dir; ; d = path.dirname(d)) {
+    try { await fsp.access(d); return d; } catch { if (d === ROOT || d === path.dirname(d)) return ROOT; }
+  }
+}
+
+// An upload request that sends no body bytes for this long is cut; what arrived
+// is kept, as with any dropped connection. There is no limit on the total time
+// of a request, so a slow link can send a large file. UPLOAD_IDLE_MS is a
+// tests-only setting, so the tests need not wait two minutes.
+const UPLOAD_IDLE_MS = Number(process.env.UPLOAD_IDLE_MS) || 120e3;
+
+// Tests only, read once at startup: PIGEONDROP_TEST_FREE_BYTES=<n> replaces the
+// free space statfs reports in the first-PUT space check, so the tests need no
+// nearly full disk. Only a plain non-negative integer counts; unset, empty or
+// anything else is inert and the real figure is used.
+const TEST_FREE_BYTES = /^\d{1,15}$/.test(process.env.PIGEONDROP_TEST_FREE_BYTES || '')
+  ? Number(process.env.PIGEONDROP_TEST_FREE_BYTES) : null;
+
+// A write that failed because the disk (or the quota) is full.
+const diskFull = (err) => !!err && (err.code === 'ENOSPC' || err.code === 'EDQUOT');
+const DISK_FULL = { error: 'not enough free disk space' };
+
+// Tests only, read once at startup: make every upload write fail after N bytes
+// of a request, so the tests need no real full or broken disk.
+//   PIGEONDROP_TEST_ENOSPC_AFTER=<bytes>        fails with ENOSPC
+//   PIGEONDROP_TEST_WRITE_ERROR=<CODE>:<bytes>  fails with that error code
+// Unset, empty or malformed values are inert. In production testFault() returns
+// null and the write path is untouched.
+const TEST_FAULT = (() => {
+  const n = Number(process.env.PIGEONDROP_TEST_ENOSPC_AFTER);
+  if (process.env.PIGEONDROP_TEST_ENOSPC_AFTER && Number.isFinite(n) && n > 0) return { code: 'ENOSPC', after: n };
+  const m = /^([A-Z][A-Z0-9]+):(\d+)$/.exec(process.env.PIGEONDROP_TEST_WRITE_ERROR || '');
+  return m && Number(m[2]) > 0 ? { code: m[1], after: Number(m[2]) } : null;
+})();
+function testEnospc() {
+  if (!TEST_FAULT) return null;
+  let n = 0;
+  return new Transform({
+    transform(c, _e, cb) {
+      if (n + c.length <= TEST_FAULT.after) { n += c.length; return cb(null, c); }
+      const keep = Math.max(0, TEST_FAULT.after - n);
+      n = TEST_FAULT.after;
+      this.push(c.subarray(0, keep));
+      cb(Object.assign(new Error('injected write error ' + TEST_FAULT.code), { code: TEST_FAULT.code }));
+    },
+  });
+}
+
+// Tests only, read once at startup: PIGEONDROP_TEST_REFUSED_STATS=1 prints
+// "refused-read <bytes>" to stderr when a refused request's body is let go, so
+// the tests can see how much of it the server read. Never carries a name or id.
+const TEST_REFUSED_STATS = process.env.PIGEONDROP_TEST_REFUSED_STATS === '1';
+const REFUSED_READ_MAX = 1024 * 1024;      // body bytes read and dropped after a refusal
+const REFUSED_IDLE_MS = 2000;              // or this long without any
+
+// Answers a refused request now, instead of after its body. The body is read
+// and dropped, so the client can still read the answer.
+// - A body that fits the cap (Content-Length known): normal keep-alive answer,
+//   the body is discarded, and the connection stays usable for the next request.
+// - Anything else (large or unknown length): read up to the cap or a short
+//   idle; if the body still has not ended, half-close (FIN, not a reset that
+//   could eat the answer) and destroy a moment later. A body that does end
+//   first leaves the connection alone, as above. No Connection: close header:
+//   Node would then reset the socket the moment the answer is flushed, before
+//   a client that is still writing has read it.
+function replyAndClose(req, res, code, body) {
+  if (res.headersSent || res.destroyed) return;
+  const cl = req.headers['content-length'];
+  const small = /^[0-9]{1,16}$/.test(cl || '') && Number(cl) <= REFUSED_READ_MAX;
+  json(res, code, body);
+  if (req.complete) return;
+  if (!req.socket || req.socket.destroyed) return;
+  let n = 0, done = false;
+  const stat = () => { if (TEST_REFUSED_STATS) console.error('refused-read ' + n); };
+  // Its own timer, not req.setTimeout: Node swaps the socket's timer when the answer is sent.
+  let idle;
+  const bump = () => { clearTimeout(idle); if (!done) idle = setTimeout(small ? gone : finish, REFUSED_IDLE_MS); };
+  const gone = () => { done = true; stat(); req.socket?.destroy(); };   // a small body that stalls
+  const onData = (c) => { n += c.length; if (!small && n >= REFUSED_READ_MAX) finish(); else bump(); };
+  const finish = () => {
+    if (done) return; done = true; clearTimeout(idle);
+    req.off('data', onData); req.pause();
+    stat();
+    if (small || req.complete) return;   // the body ended: the socket is clean, Node keeps it
+    const end = () => {
+      const sock = req.socket;
+      if (!sock || sock.destroyed) return;
+      sock.end();
+      setTimeout(() => sock.destroy(), 1000).unref();
+    };
+    if (res.writableFinished) end(); else res.once('finish', end);
+    setTimeout(() => req.socket?.destroy(), 5000).unref();   // a client that never reads the answer
+  };
+  req.on('data', onData);
+  req.once('end', finish);
+  req.once('close', () => { if (!done) { done = true; clearTimeout(idle); stat(); } });
+  req.resume();                     // a paused request (readBody's 413) does not flow by itself
+  bump();
+}
+
+// After a refusal that stops reading the body (507, 413): read and discard the
+// rest so the answer can be read, but never for longer than the idle limit
+// without bytes, and not at all for a body that is already over.
+function drain(req, res) {
+  req.resume();
+  if (req.complete) return;
+  const arm = () => { if (!req.complete) req.setTimeout(UPLOAD_IDLE_MS, () => req.destroy()); };
+  arm();
+  res.once('finish', arm);           // Node swaps in its keep-alive timer when the answer is sent
+  // If the answer already went out, the socket is idle between requests:
+  // give it back Node's keep-alive timer rather than no timer at all.
+  req.once('end', () => {
+    // Not if the socket already serves a newer (pipelined) request.
+    const cur = req.socket?._httpMessage;
+    if (res.writableFinished && !res.destroyed && (!cur || cur === res)) req.socket?.setTimeout(server.keepAliveTimeout);
+    else req.setTimeout(0);
+  });
+}
+
+// A write failed for another reason: say so, then close the connection, with
+// its unread body, instead of leaving it open for ever.
+function failAndClose(req, res, body) {
+  if (!res.headersSent && !res.destroyed) {
+    res.setHeader('connection', 'close');
+    json(res, 500, body);
+  }
+  const close = () => req.destroy();
+  if (res.writableFinished || res.destroyed) close(); else res.once('finish', close);
+  setTimeout(close, 5000).unref();   // a client that never reads the answer
+}
+
+// Cuts the request if the body stalls. Only armed while the server is waiting
+// for body bytes: call the returned function once the body has ended, so a
+// long scan afterwards is never mistaken for silence.
+function watchIdle(req) {
+  req.setTimeout(UPLOAD_IDLE_MS, () => req.destroy());
+  return () => req.setTimeout(0);
+}
+
+// Appends the body to the .part. It never truncates, and never writes more
+// than the file still lacks. A failed or dropped request keeps what arrived.
+async function receive(req, res, entry, rec, offset, send) {
+  const { id, meta } = entry;
+  entry.verdict = null;              // the bytes are about to change: no old verdict applies
+  const room = meta.size - offset;
+  let got = 0, over = false;
+  const count = new Transform({
+    transform(c, _e, cb) {
+      got += c.length;
+      if (got > room) { over = true; return cb(new Error('too many bytes')); }
+      cb(null, c);
+    },
+  });
+  const ws = fs.createWriteStream(entry.part, { flags: 'a' });
+  const wsClosed = new Promise((r) => ws.once('close', r));
+  let failed = null;
+  // The request is piped by hand, not through pipeline(): pipeline would tear
+  // the request down on an error, and with it the socket the 413 must go to.
+  req.on('close', () => { if (!req.complete) count.destroy(new Error('connection closed')); });
+  if (req.destroyed && !req.complete) count.destroy(new Error('connection closed'));
+  const bodyDone = watchIdle(req);
+  req.pipe(count);
+  const gate = testEnospc();
+  try { await (gate ? pipeline(count, gate, ws) : pipeline(count, ws)); }
+  catch (err) { failed = err; }
+  await wsClosed;
+  req.unpipe(count);
+  bodyDone();
+
+  try {
+    if (active.get(id) === rec) active.delete(id);
+    meta.lastActivity = Date.now();
+    await saveMeta(entry).catch(() => {});
+  } finally { rec.resolveClosed(); }
+
+  if (over) { drain(req, res); logActivity(req, 'upload', { path: meta.path, result: 'rejected', reason: 'too much data' }); return json(res, 413, { error: 'too much data' }); }
+  if (diskFull(failed)) {
+    // What was written stays: the upload continues from it once there is room.
+    drain(req, res);
+    logActivity(req, 'upload', { path: meta.path, result: 'rejected', reason: DISK_FULL.error });
+    return json(res, 507, DISK_FULL);
+  }
+  if (failed) {
+    // The client is gone (or about to be): nothing to tell it, and what
+    // arrived stays for the next try.
+    if (failed.message !== 'connection closed') return failAndClose(req, res, { error: 'upload failed' });
+    return;
+  }
+  send(await finalise(entry, req));
+}
+
+// Runs once per upload: scan the whole file, pick the final name, rename.
+// Callers that arrive while it runs, or after, get the same answer.
+function finalise(entry, req) {
+  const existing = finishing.get(entry.id);
+  if (existing) return existing;
+  const p = (async () => {
+    const { id, meta: m } = entry;
+    try {
+      m.state = 'finishing';
+      m.lastActivity = Date.now();
+      await saveMeta(entry);
+
+      const cfg = settings.icap;
+      let scan = 'off', note;
+      let out = null;
+      const resumed = m.resumes > 0 ? { resumed: m.resumes } : {};
+      // The answer is stored before the entry is dropped, so at every await
+      // either the entry, the running finalise or the stored result can be found.
+      let cleanup = null;
+      // Never publish a file that is not the size that was promised: the part
+      // may have lost its start or its tail since the last request. Checked
+      // before the scan, so a short part is never sent to the scanner.
+      const sizeOf = async () => {
+        try { return await fsp.stat(entry.part); }
+        catch (err) {
+          if (err.code !== 'ENOENT') throw err;
+          return null;
+        }
+      };
+      const mismatch = async (have) => {
+        m.state = 'open';
+        await saveMeta(entry).catch(() => {});
+        return { status: 409, body: { error: 'resume mismatch', held: have } };
+      };
+      const before = await sizeOf();
+      if (!before) {
+        await dropEntry(entry, { part: false });
+        return { status: 404, body: { error: 'unknown upload' } };
+      }
+      if (before.size !== m.size) return await mismatch(before.size);
+
+      if (cfg.enabled) {
+        // A clean (or skipped) verdict from an earlier try is reused while the
+        // part is byte-for-byte the file it was given for: same size and mtime.
+        const v = entry.verdict;
+        if (v && v.scan === 'clean' && v.size === before.size && v.mtimeMs === before.mtimeMs) { scan = 'clean'; }
+        else {
+          entry.verdict = null;
+          const r = await scanFile(entry.part, m.name, cfg);
+          if (r.verdict === 'blocked') {
+            cleanup = () => dropEntry(entry);
+            logActivity(req, 'upload_blocked', { path: m.path, size: m.size, reason: r.reason,
+              ...(r.threat ? { threat: r.threat } : {}), ...resumed });
+            out = { status: 422, body: { error: 'blocked', reason: r.reason, threat: r.threat, name: m.name } };
+          } else if (r.verdict === 'error') {
+            logActivity(req, 'upload_scan_error', { path: m.path, size: m.size, reason: r.detail,
+              result: cfg.failClosed ? 'rejected' : 'accepted', ...resumed });
+            if (cfg.failClosed) {
+              cleanup = () => dropEntry(entry);
+              out = { status: 502, body: { error: 'scan failed', detail: r.detail, name: m.name } };
+            } else { scan = 'skipped'; note = r.detail; }
+          } else scan = 'clean';
+          if (!out) {
+            // The part may have changed while it was being scanned.
+            const after = await sizeOf();
+            if (!after) {
+              await dropEntry(entry, { part: false });
+              return { status: 404, body: { error: 'unknown upload' } };
+            }
+            if (after.size !== m.size) return await mismatch(after.size);
+            // Only a clean verdict is kept: a skipped one means no scan happened,
+            // and a retry must ask the scanner again under the current settings.
+            if (scan === 'clean' && after.mtimeMs === before.mtimeMs) entry.verdict = { size: after.size, mtimeMs: after.mtimeMs, scan: 'clean' };
+          }
+        }
+      }
+
+      if (!out) {
+        // The name is settled now, not when the upload began: somebody may
+        // have created the file while it was arriving.
+        let finalName = m.name, target = path.join(entry.dir, finalName);
+        const exists = fs.existsSync(target);
+        if (exists && m.mode === null) {
+          cleanup = () => dropEntry(entry);
+          logActivity(req, 'upload', { path: m.path, result: 'rejected', reason: 'exists' });
+          out = { status: 409, body: { error: 'exists', name: m.name } };
+        } else {
+          if (exists && m.mode === 'keep') { finalName = freeName(entry.dir, m.name); target = path.join(entry.dir, finalName); }
+          const replaced = m.mode === 'replace' && exists;
+          await fsp.rename(entry.part, target);
+          cleanup = () => dropEntry(entry, { part: false });
+          const st = await fsp.stat(target);
+          if (scan !== 'skipped') logActivity(req, 'upload', { path: relPath(target), size: st.size, result: scan, ...(replaced ? { replaced: true } : {}), ...resumed });
+          out = { status: 200, body: { ok: true, name: finalName, size: st.size, scan, note } };
+        }
+      }
+      results.set(id, { path: m.path, size: m.size, lastModified: m.lastModified, ...out, at: Date.now() });
+      // The result is stored; a failed cleanup must not turn it into a 500.
+      await cleanup().catch(() => {});
+      return out;
+    } catch {
+      // Unexpected: keep the partial so a retry at offset=size runs this again.
+      return { status: 500, body: { error: 'upload failed' } };
+    }
+  })();
+  finishing.set(entry.id, p);
+  p.then(() => { if (finishing.get(entry.id) === p) finishing.delete(entry.id); });
+  return p;
+}
+
+async function upload(req, res, rel, q) {
+  const mode = q.mode;
   let full = safe(rel);
   if (!full || full === ROOT) { req.resume(); return refuse(req, res, 'upload', 400, 'bad path', { path: asked(rel) }); }
   let name = path.basename(full);
   if (!safeName(name)) { req.resume(); return refuse(req, res, 'upload', 400, 'bad filename', { path: relPath(full) }); }
+  // Names that look like our own partial files would be swept as debris, or
+  // collide with one; and a name needs room for the longest suffix we add.
+  if (isPartialName(name) || /\.[0-9a-f]{32}$/i.test(name)) { req.resume(); return refuse(req, res, 'upload', 400, 'bad filename', { path: relPath(full) }); }
+  if (nameTooLong(name)) { req.resume(); return refuse(req, res, 'upload', 400, 'file name too long', { path: relPath(full) }); }
+  if (q.id) return resumable(req, res, full, name, q);
 
   await fsp.mkdir(path.dirname(full), { recursive: true });
 
@@ -548,7 +1169,15 @@ async function upload(req, res, rel, mode) {
   // the same reason: a file under scrutiny is never visible under its name.
   const tmp = full + '.part';
   try {
-    await pipeline(req, fs.createWriteStream(tmp));
+    // Piped by hand: pipeline() would tear the request down on an error.
+    const body = new PassThrough();
+    req.on('close', () => { if (!req.complete) body.destroy(new Error('connection closed')); });
+    if (req.destroyed && !req.complete) body.destroy(new Error('connection closed'));
+    const bodyDone = watchIdle(req);
+    req.pipe(body);
+    const gate = testEnospc();
+    try { await (gate ? pipeline(body, gate, fs.createWriteStream(tmp)) : pipeline(body, fs.createWriteStream(tmp))); }
+    finally { req.unpipe(body); bodyDone(); }
 
     const cfg = settings.icap;
     let scan = 'off', note;
@@ -581,13 +1210,19 @@ async function upload(req, res, rel, mode) {
     json(res, 200, { ok: true, name, size: st.size, scan, note });
   } catch (err) {
     await fsp.rm(tmp, { force: true });
-    json(res, 500, { error: String(err.message || err) });
+    if (diskFull(err)) {
+      drain(req, res);
+      logActivity(req, 'upload', { path: relPath(full), result: 'rejected', reason: DISK_FULL.error });
+      return json(res, 507, DISK_FULL);
+    }
+    failAndClose(req, res, { error: String(err.message || err) });
   }
 }
 
 async function download(req, res, rel) {
   const full = safe(rel);
   if (!full) return json(res, 400, { error: 'bad path' });
+  if (isPartialName(path.basename(full))) return json(res, 404, { error: 'not found' });
   let st;
   try { st = await fsp.stat(full); } catch { return json(res, 404, { error: 'not found' }); }
   if (st.isDirectory()) return json(res, 400, { error: 'is a directory' });
@@ -652,7 +1287,7 @@ async function collect(full, name, out) {
     try { entries = await fsp.readdir(full); } catch { return; }
     entries.sort((a, b) => a.localeCompare(b));
     for (const e of entries) {
-      if (e.startsWith('.') || e.endsWith('.part')) continue;
+      if (e.startsWith('.') || isPartialName(e)) continue;
       await collect(path.join(full, e), name + '/' + e, out);
     }
   } else if (st.isFile()) {
@@ -666,6 +1301,7 @@ async function zip(req, res, rels, filename) {
   for (const rel of rels) {
     const full = safe(rel);
     if (!full || full === ROOT) return json(res, 400, { error: 'bad path' });
+    if (isPartialName(path.basename(full))) continue;
     asked.push(relPath(full));
     await collect(full, path.basename(full), items);
   }
@@ -873,7 +1509,7 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'GET' && p === '/api/exists') {
       const full = safe(url.searchParams.get('path') || '');
-      if (!full || full === ROOT) return json(res, 400, { error: 'bad path' });
+      if (!full || full === ROOT || isPartialName(path.basename(full))) return json(res, 400, { error: 'bad path' });
       return json(res, 200, { exists: fs.existsSync(full) });
     }
 
@@ -882,9 +1518,18 @@ const server = http.createServer(async (req, res) => {
       return items ? json(res, 200, { items }) : json(res, 400, { error: 'bad path' });
     }
 
-    if (req.method === 'PUT' && p.startsWith('/api/upload/')) {
-      return await upload(req, res, p.slice('/api/upload'.length),
-                          url.searchParams.get('mode'));
+    if ((req.method === 'PUT' || req.method === 'HEAD') && p.startsWith('/api/upload/')) {
+      const q = parseUploadQuery(url.searchParams);
+      if (!q.ok) {
+        if (req.method === 'HEAD') { res.writeHead(400); return res.end(); }
+        req.resume();
+        return refuse(req, res, 'upload', 400, q.error, { path: asked(p.slice('/api/upload'.length)) });
+      }
+      if (req.method === 'HEAD') {
+        if (!q.id) { res.writeHead(404); return res.end(); }
+        return await uploadHead(req, res, p.slice('/api/upload'.length), q);
+      }
+      return await upload(req, res, p.slice('/api/upload'.length), q);
     }
 
     if (req.method === 'GET' && p.startsWith('/api/download/')) {
@@ -907,7 +1552,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && p === '/api/delete') {
       const { target } = await readJson(req);
       const full = safe(target);
-      if (!full || full === ROOT) return refuse(req, res, 'delete', 400, 'bad path', { path: asked(target) });
+      if (!full || full === ROOT || isPartialName(path.basename(full))) return refuse(req, res, 'delete', 400, 'bad path', { path: asked(target) });
       const existed = fs.existsSync(full);
       await fsp.rm(full, { recursive: true, force: true });
       if (existed) logActivity(req, 'delete', { path: relPath(full) });
@@ -918,7 +1563,8 @@ const server = http.createServer(async (req, res) => {
       const { target, name } = await readJson(req);
       const full = safe(target);
       const clean = safeName(name);
-      if (!full || full === ROOT) return refuse(req, res, 'rename', 400, 'bad path', { path: asked(target) });
+      if (!full || full === ROOT || isPartialName(path.basename(full))) return refuse(req, res, 'rename', 400, 'bad path', { path: asked(target) });
+      if (clean && isPartialName(clean)) return refuse(req, res, 'rename', 400, 'bad name', { path: relPath(full), to: asked(name) });
       if (!clean) return refuse(req, res, 'rename', 400, 'a name cannot contain / or \\', { path: relPath(full), to: asked(name) }, 'bad name');
       const dest = path.join(path.dirname(full), clean);
       if (fs.existsSync(dest)) return refuse(req, res, 'rename', 409, 'that name is taken', { path: relPath(full), to: relPath(dest) }, 'name taken');
@@ -932,6 +1578,7 @@ const server = http.createServer(async (req, res) => {
       const base = safe(dir || '/');
       const clean = safeName(name);
       if (!base) return refuse(req, res, 'mkdir', 400, 'bad path', { path: asked(dir) });
+      if (clean && isPartialName(clean)) return refuse(req, res, 'mkdir', 400, 'bad name', { path: relPath(base), to: asked(name) });
       if (!clean) return refuse(req, res, 'mkdir', 400, 'a folder name cannot contain / or \\', { path: relPath(base), to: asked(name) }, 'bad name');
       try { await fsp.mkdir(path.join(base, clean), { recursive: false }); }
       catch (err) {
@@ -949,6 +1596,10 @@ const server = http.createServer(async (req, res) => {
     // Validation and bad-JSON refusals on the state-changing routes.
     const attempted = { '/api/settings': req.method === 'PUT' && 'settings', '/api/delete': 'delete',
       '/api/rename': 'rename', '/api/mkdir': 'mkdir' }[p];
+    if (code === 413 && !res.headersSent) {
+      logActivity(req, attempted || (p === '/api/zip' ? 'zip' : 'request'), { result: 'rejected', reason: 'body too large' });
+      return replyAndClose(req, res, 413, { error: 'body too large' });
+    }
     if (code < 500 && attempted && !res.headersSent) {
       return refuse(req, res, attempted, code, String(err.message || err));
     }
@@ -959,24 +1610,52 @@ const server = http.createServer(async (req, res) => {
 
 fs.mkdirSync(ROOT, { recursive: true });
 
-// A .part file can only be an upload that did not finish, and nothing is in
-// flight at startup, so anything here is debris from a previous run.
+// Unfinished uploads from a previous run: valid, unexpired ones are kept (the
+// client may resume them); everything else that looks like a partial is
+// debris. This finishes before the server listens. Console lines name the
+// file only: the upload id is a secret and never printed.
 try {
-  for (const f of fs.readdirSync(ROOT, { recursive: true })) {
-    if (typeof f === 'string' && f.endsWith('.part')) {
-      fs.rmSync(path.join(ROOT, f), { force: true });
-      console.log(`removed stale partial upload: ${f}`);
-    }
-  }
-} catch {}
+  const { registry, removed } = await scanPartials(ROOT, Date.now(), PARTIAL_TTL_MS);
+  for (const [id, e] of registry) partials.set(id, { ...e, ready: Promise.resolve() });
+  for (const f of removed) console.log(`removed stale partial upload: ${f}`);
+} catch {
+  console.log('could not scan for unfinished uploads; starting with none');
+}
 
+// Expired partials are removed every 15 minutes. PARTIAL_SWEEP_MS is a
+// tests-only setting, so the tests need not wait that long. unref(): the timer never keeps the
+// process alive, so SIGTERM/SIGINT draining is unaffected.
+const SWEEP_MS = Number(process.env.PARTIAL_SWEEP_MS) || 15 * 60e3;
+setInterval(() => {
+  const busy = (id) => active.has(id) || finishing.has(id);
+  // Removal happens under the upload's lock, after looking again: a resume
+  // that arrived since the candidate was picked wins, and the registry entry
+  // goes first (dropEntry) so nobody finds a half-removed upload.
+  const remove = (e) => withLock(e.id, async () => {
+    const now = Date.now();
+    if (partials.get(e.id) !== e || busy(e.id) || now - Math.min(e.meta.lastActivity, now) <= PARTIAL_TTL_MS) return false;
+    try { await dropEntry(e); } catch (err) { partials.set(e.id, e); throw err; }
+    return true;
+  });
+  sweepPartials(partials, Date.now(), PARTIAL_TTL_MS, busy, remove)
+    .then((gone) => { for (const f of gone) console.log(`removed expired partial upload: ${f}`); })
+    .catch(() => {});
+}, SWEEP_MS).unref();
+
+// Node's default cuts every request, uploads included, five minutes after it
+// starts, however well it is going. Uploads are bounded by going idle instead
+// (watchIdle); slow or missing headers are still cut by headersTimeout.
+server.requestTimeout = 0;
+// KEEP_ALIVE_MS is a tests-only setting, to see an idle socket closed quickly.
+if (Number(process.env.KEEP_ALIVE_MS) > 0) server.keepAliveTimeout = Number(process.env.KEEP_ALIVE_MS);
 server.listen(PORT, HOST, () => {
   console.log(`${TITLE} — serving ${ROOT} on http://${HOST}:${PORT}`);
 });
 
 // Finish what is in flight before exiting. Without this, a restart during a
-// large upload drops the connection and leaves a .part behind — and an
-// updater that restarts services is exactly the thing most likely to do it.
+// large upload drops the connection — the partial is kept and the upload can
+// carry on, but finishing is better — and an updater that restarts services
+// is exactly the thing most likely to do it.
 let closing = false;
 for (const sig of ['SIGTERM', 'SIGINT']) {
   process.on(sig, () => {
