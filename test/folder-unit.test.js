@@ -2,6 +2,9 @@
 // the per-folder file tally.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
 import { parseFolderPath, checkSegments, folderCaps, createFolderRuns } from '../folder.js';
 import { parseUploadQuery } from '../resume.js';
 
@@ -162,4 +165,121 @@ test('runs untouched for longer than the ttl are gone', () => {
   assert.equal(r.allow('r1', '/d/a.txt', 1000), null);   // exactly ttl: still alive
   assert.equal(r.allow('r1', '/d/a.txt', 2001), 'unknown folder upload');
   assert.equal(r.size(), 0);
+});
+
+// --- the browser-side folder helpers, loaded the way the pager is ------------
+const fc = { TextEncoder };   // a bare vm context has none; browsers do
+vm.runInNewContext(fs.readFileSync(path.join(import.meta.dirname, '..', 'public', 'folder-client.js'), 'utf8')
+  + ';this.isHiddenOrSystem = isHiddenOrSystem; this.segmentProblem = segmentProblem; this.classifyEntries = classifyEntries;'
+  + 'this.panelSummary = panelSummary; this.leftOutText = leftOutText; this.summaryTitle = summaryTitle; this.summaryLine = summaryLine; this.hiddenNote = hiddenNote;', fc);
+
+const f = (p, size = 10) => ({ path: p, size });
+const js = (x) => JSON.parse(JSON.stringify(x));   // vm objects come from another realm
+const cls = (entries, o = {}) => js(fc.classifyEntries(entries, { leaveOutHidden: true, maxDepth: 16, maxFiles: 5000, baseDepth: 0, ...o }));
+
+test('isHiddenOrSystem: dot names and the system list, any case', () => {
+  for (const n of ['.git', '.DS_Store', '.', 'Thumbs.db', 'THUMBS.DB', 'desktop.ini', 'Desktop.INI', 'ehthumbs.db',
+    '__MACOSX', '__macosx', '$RECYCLE.BIN', '$recycle.bin', 'System Volume Information', 'system volume information'])
+    assert.equal(fc.isHiddenOrSystem(n), true, n);
+  for (const n of ['a.txt', 'notes..txt', 'thumbs.db.txt', 'my.git', 'System Volume']) assert.equal(fc.isHiddenOrSystem(n), false, n);
+});
+
+test('segmentProblem mirrors the server rules', () => {
+  const p = fc.segmentProblem;
+  for (const s of ['', '.', '..', ' a', 'a ', 'a/b', 'a\\b', 'a\0b', 'a%2eb', 'a%2Fb', 'x.part', 'x.PART.json', 'x.part.json.tmp', 'x'.repeat(201)])
+    assert.equal(p(s, true), 'name not allowed', JSON.stringify(s));
+  assert.equal(p('x.' + 'ab'.repeat(16), true), 'name not allowed');
+  assert.equal(p('x.' + 'ab'.repeat(16), false), null);
+  for (const s of ['a', 'notes..txt', 'a..b', 'café.txt', '100%', '%zz']) assert.equal(p(s, true), null, s);
+  assert.equal(p('x'.repeat(200), true), null);
+  assert.equal(p('é'.repeat(100), true), null);          // 200 bytes + 47 fits
+  assert.equal(p('é'.repeat(105), true), 'name too long'); // 210 bytes + 47 does not
+  assert.equal(p('é'.repeat(105), false), 'name too long');
+});
+
+test('classifyEntries keeps ordinary files and counts folders, bytes', () => {
+  const r = cls([f('top/a.txt', 5), f('top/sub/b.txt', 7), f('top/sub/deep/c.txt', 1)]);
+  assert.equal(r.included.length, 3);
+  assert.deepEqual(r.leftOut, []);
+  assert.deepEqual(r.counts, { files: 3, folders: 3 });
+  assert.equal(r.totalBytes, 13);
+  assert.equal(r.overFiles, false);
+});
+
+test('classifyEntries lists a hidden folder once with its file count', () => {
+  const r = cls([f('top/a.txt'), f('top/.git/HEAD'), f('top/.git/objects/ab/cd'), f('top/.git/objects/ef'), f('top/.DS_Store')]);
+  assert.deepEqual(r.included.map((e) => e.path), ['top/a.txt']);
+  assert.deepEqual(r.leftOut, [
+    { path: 'top/.git/', reason: 'hidden or system file', count: 3 },
+    { path: 'top/.DS_Store', reason: 'hidden or system file' },
+  ]);
+  assert.deepEqual(r.counts, { files: 1, folders: 1 });
+});
+
+test('classifyEntries keeps hidden files when the box is unticked', () => {
+  const r = cls([f('top/a.txt'), f('top/.git/HEAD'), f('top/.DS_Store')], { leaveOutHidden: false });
+  assert.equal(r.included.length, 3);
+  assert.deepEqual(r.leftOut, []);
+});
+
+test('classifyEntries leaves out names the server would refuse even when unticked', () => {
+  const long = 'é'.repeat(105);
+  const r = cls([f('top/ok.txt'), f('top/a.part'), f('top/ ' + 'x'), f('top/x.' + 'ab'.repeat(16)), f('top/' + long),
+    f('top/bad%2Fname/x.txt'), f('top/bad%2Fname/y.txt'), f('top/notes..txt')], { leaveOutHidden: false });
+  assert.deepEqual(r.included.map((e) => e.path), ['top/ok.txt', 'top/notes..txt']);
+  assert.deepEqual(r.leftOut, [
+    { path: 'top/a.part', reason: 'name not allowed' },
+    { path: 'top/ x', reason: 'name not allowed' },
+    { path: 'top/x.' + 'ab'.repeat(16), reason: 'name not allowed' },
+    { path: 'top/' + long, reason: 'name too long' },
+    { path: 'top/bad%2Fname/', reason: 'name not allowed', count: 2 },
+  ]);
+});
+
+test('classifyEntries leaves out files that are too deep, counting baseDepth', () => {
+  const entries = [f('top/a.txt'), f('top/b/c.txt'), f('top/b/c/d.txt')];
+  let r = cls(entries, { maxDepth: 3 });
+  assert.deepEqual(r.leftOut, []);
+  r = cls(entries, { maxDepth: 3, baseDepth: 1 });
+  assert.deepEqual(r.included.map((e) => e.path), ['top/a.txt', 'top/b/c.txt']);
+  assert.deepEqual(r.leftOut, [{ path: 'top/b/c/d.txt', reason: 'too deep' }]);
+});
+
+test('classifyEntries leaves out empty folders and ignores non-empty dir entries', () => {
+  const r = cls([f('top/a.txt'), { path: 'top/empty', dir: true, empty: true }, { path: 'top/sub', dir: true },
+    { path: 'top/.git/refs', dir: true, empty: true }, f('top/.git/HEAD')]);
+  assert.deepEqual(r.included.map((e) => e.path), ['top/a.txt']);
+  assert.deepEqual(r.leftOut, [
+    { path: 'top/empty/', reason: 'empty folder' },
+    { path: 'top/.git/', reason: 'hidden or system file', count: 1 },
+  ]);
+});
+
+test('classifyEntries flags more files than the cap', () => {
+  const three = [f('t/a'), f('t/b'), f('t/c')];
+  assert.equal(cls(three, { maxFiles: 3 }).overFiles, false);
+  assert.equal(cls(three, { maxFiles: 2 }).overFiles, true);
+});
+
+test('text builders', () => {
+  const size = (n) => n + ' B';
+  assert.deepEqual(js(fc.leftOutText([
+    { path: 'top/.git/', reason: 'hidden or system file', count: 1903 },
+    { path: 'top/x/', reason: 'name not allowed', count: 1 },
+    { path: 'top/a/.DS_Store', reason: 'hidden or system file' },
+    { path: 'top/a/b.part', reason: 'name not allowed' },
+    { path: 'top/e/', reason: 'empty folder' },
+  ])), ['/.git/ (1,903 files)', '/x/ (1 file, name not allowed)', '/a/.DS_Store',
+    '/a/b.part (name not allowed)', '/e/ (empty folder)']);
+  assert.equal(fc.panelSummary({ counts: { files: 1214, folders: 12 }, totalBytes: 5, leftOut: [1, 2] }, size), '1,214 files in 12 folders · 5 B · 2 left out');
+  assert.equal(fc.panelSummary({ counts: { files: 1, folders: 1 }, totalBytes: 5, leftOut: [] }, size), '1 file in 1 folder · 5 B');
+  assert.equal(fc.summaryTitle('top', 87, 214), 'top/ · file 87 of 214');
+  assert.equal(fc.summaryTitle('top', 87, 1214), 'top/ · file 87 of 1,214');
+  const base = { doneBytes: '731 MB', totalBytes: '1.8 GB', uploaded: 86, blocked: 1, skipped: 2, failed: 0, scanOn: true };
+  const fmt = (x) => x;
+  assert.equal(fc.summaryLine(base, fmt), '731 MB of 1.8 GB · scanned 86 · blocked 1 · already there, skipped 2 · failed 0');
+  assert.equal(fc.summaryLine({ ...base, scanOn: false, uploaded: 1500 }, fmt), '731 MB of 1.8 GB · uploaded 1,500 · blocked 1 · already there, skipped 2 · failed 0');
+  assert.equal(fc.hiddenNote(12), '12 hidden files uploaded; the list does not show hidden files');
+  assert.equal(fc.hiddenNote(1), '1 hidden file uploaded; the list does not show hidden files');
+  assert.equal(fc.hiddenNote(1200), '1,200 hidden files uploaded; the list does not show hidden files');
 });
