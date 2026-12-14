@@ -110,6 +110,29 @@ button.act.primary:hover{background:var(--signal);color:#0d0f11;border-color:var
   border:1px solid var(--signal-dim);padding:5px 12px}
 .q-retry:hover{background:var(--signal);color:#0d0f11;border-color:var(--signal)}
 
+/* --- folder upload --- */
+.fpanel{margin:20px 0 0;padding:16px clamp(14px,3vw,20px);border:1px solid var(--signal-dim);
+  background:var(--panel-lo)}
+.fpanel:focus{outline:none}
+.fpanel h2{font-family:var(--narrow);font-weight:700;text-transform:uppercase;
+  font-size:1.05rem;letter-spacing:.02em;margin:0 0 8px;overflow-wrap:anywhere}
+.fp-sum{margin:0 0 12px;font-family:var(--mono);font-size:.84rem;color:var(--ink);overflow-wrap:anywhere}
+.fp-out{margin:0 0 12px;padding:4px 10px;border-left:3px solid var(--amber);
+  font-family:var(--mono);font-size:.76rem;color:var(--steel-dim);overflow-wrap:anywhere}
+.fp-out b{color:var(--amber);font-weight:500}
+.fp-opt{display:flex;align-items:flex-start;gap:10px;margin:8px 0;cursor:pointer;
+  font-family:var(--mono);font-size:.8rem;color:var(--steel-dim)}
+.fp-opt input{margin:2px 0 0;accent-color:var(--signal)}
+.fp-note{margin:8px 0 0;font-family:var(--mono);font-size:.78rem;color:var(--steel-dim)}
+.fp-note:empty{display:none}
+.fp-foot{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:10px;margin-top:14px}
+button.act:disabled{opacity:.5;cursor:default}
+.tag{font-family:var(--mono);font-size:.7rem;color:var(--steel-dim);
+  border:1px solid var(--rule-hi);padding:1px 7px}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+.q-btns{grid-column:1/-1;display:flex;flex-wrap:wrap;gap:10px}
+.q-btns .q-retry{margin-top:8px}
+
 /* --- listing --- */
 .search{display:block;width:100%;padding:10px 12px;margin:0 0 -1px;
   font-family:var(--mono);font-size:.85rem;color:var(--ink);
@@ -282,9 +305,28 @@ footer a{color:var(--steel-dim)}
     <button class="act" id="btn-activity" hidden>Activity</button>
     <button class="act" id="btn-settings">Settings</button>
     <button class="act" id="btn-mkdir">New folder</button>
+    <button class="act" id="btn-folder">Upload folder</button>
     <button class="act primary" id="btn-pick">Upload files</button>
     <input type="file" id="picker" multiple hidden>
+    <input type="file" id="folder-picker" webkitdirectory multiple hidden>
   </div>
+
+  <section class="fpanel" id="fpanel" tabindex="-1" aria-labelledby="fp-title" hidden>
+    <h2 id="fp-title"></h2>
+    <p class="fp-sum" id="fp-sum"></p>
+    <p class="fp-note" id="fp-exists"></p>
+    <div class="fp-out" id="fp-out" hidden></div>
+    <label class="fp-opt"><input type="checkbox" id="fp-hidden" checked>
+      <span>Leave out hidden and system files (.git, .env, .DS_Store, Thumbs.db)</span></label>
+    <label class="fp-opt"><input type="checkbox" id="fp-replace">
+      <span>Replace files that are already there (otherwise they are skipped)</span></label>
+    <p class="fp-note" id="fp-check" role="status"></p>
+    <p class="fp-note" id="fp-why"></p>
+    <div class="fp-foot">
+      <button type="button" class="act" id="fp-cancel">Cancel</button>
+      <button type="button" class="act primary" id="fp-go"></button>
+    </div>
+  </section>
 
   <div class="drop" id="drop">
     <p><strong>Drop files here</strong> to upload to this folder</p>
@@ -292,6 +334,7 @@ footer a{color:var(--steel-dim)}
   </div>
 
   <div class="queue" id="queue"></div>
+  <p class="sr" id="fp-live" role="status"></p>
   <p class="msg" id="msg" role="status"></p>
 
   <input type="search" class="search" id="search" placeholder="Filter by name" aria-label="Filter files by name" autocomplete="off" spellcheck="false">
@@ -401,6 +444,7 @@ footer a{color:var(--steel-dim)}
 <script src="csv.js"></script>
 <script src="pager.js"></script>
 <script src="resume-client.js"></script>
+<script src="folder-client.js"></script>
 <script>
 // Every request is relative, so this page works from whatever URL it is served at.
 const api = (p) => new URL(p, location.href.endsWith('/') ? location.href : location.href + '/').toString();
@@ -715,6 +759,11 @@ function render() {
         <button data-a="del" class="del" aria-label="Delete">${ICON.del}</button>
       </div></td>`;
     tr.querySelector('.t').textContent = it.name;   // never innerHTML a filename
+    if (it.dir && activeRun && activeRun.working && activeRun.dir === cwd && activeRun.top === it.name) {
+      const tag = document.createElement('span');
+      tag.className = 'tag'; tag.textContent = 'uploading';
+      tr.querySelector('.nm').append(tag);
+    }
     if (it.dir) tr.querySelector('.nm').onclick = () => go(full);
     const box = tr.querySelector('.ck input');
     box.setAttribute('aria-label', 'Select ' + it.name);
@@ -794,12 +843,14 @@ const LOG_FILTERS = [['all','All'],['uploads','Uploads'],['downloads','Downloads
   ['changes','Deletes & renames'],['blocked','Blocked by scanner'],['settings','Settings']];
 const ACTION_LABEL = { upload:'upload', upload_blocked:'upload blocked', upload_scan_error:'scan error',
   download:'download', download_zip:'download zip', delete:'delete', rename:'rename',
-  mkdir:'new folder', settings:'settings' };
+  mkdir:'new folder', settings:'settings', upload_folder:'folder upload' };
 const activityDlg = $('activity');
 
 // The one-line description of where an event happened, for the table and CSV.
 const logPath = (e) => e.paths ? e.paths.join(', ') : (e.to ? `${e.path} -> ${e.to}` : (e.path || ''));
-const logDetail = (e) => e.changes
+const logDetail = (e) => e.action === 'upload_folder' && e.files !== undefined
+  ? `${e.files} files: ${e.uploaded} uploaded, ${e.blocked} blocked, ${e.skipped} skipped, ${e.failed} failed, ${e.leftOut} left out`
+  : e.changes
   ? e.changes.map((c) => c.changed ? `${c.field} changed` : `${c.field}: ${c.from} -> ${c.to}`).join('; ')
   : [e.result, e.reason, e.threat && `threat ${e.threat}`, e.resumed > 0 && `resumed ${e.resumed}\u00d7`].filter(Boolean).join(': ');
 const shortUa = (ua) => ua.length > 40 ? ua.slice(0, 40) + '\u2026' : ua;
@@ -1024,20 +1075,27 @@ function headUpload(st) {
   });
 }
 
-function upload(file, card, mode) {
+// opts is set only for a file that belongs to a folder upload: { segments, dir,
+// folder, onProgress }. Without it nothing here behaves differently.
+function upload(file, card, mode, opts) {
   if (!card) {
     card = document.createElement('div');
     card.className = 'q';
     card.innerHTML = '<div class="q-name"></div><div class="q-pct">0%</div><div class="q-bar"><b></b><i></i></div><div class="q-note"></div>';
-    card.querySelector('.q-name').textContent = file.name;
-    queue.append(card);
+    card.querySelector('.q-name').textContent = opts ? opts.segments.join('/') : file.name;
+    if (!opts) queue.append(card);     // a folder file only shows a card when it needs one
   }
+  if (opts) card._opts = opts;
   if (mode) card.dataset.mode = mode;
   mode = card.dataset.mode || undefined;
   const pct = card.querySelector('.q-pct'), saved = card.querySelector('.q-bar b'),
         bar = card.querySelector('.q-bar i'), note = card.querySelector('.q-note');
   const size = file.size;
-  const base = api('api/upload' + ((cwd === '/' ? '' : cwd) + '/' + file.name).split('/').map(encodeURIComponent).join('/'));
+  // The folder it was chosen for, not wherever the page has been browsed to since.
+  const dir = opts ? opts.dir : cwd;
+  const base = api('api/upload' + ((dir === '/' ? '' : dir) + '/' + (opts ? opts.segments.join('/') : file.name)).split('/').map(encodeURIComponent).join('/'));
+  const fq = opts ? '&folder=' + opts.folder : '';
+  const show = () => { if (opts && !card.isConnected) queue.append(card); };
   const pctOf = (n) => size ? Math.min(100, Math.floor(n / size * 100)) : 100;
 
   const st = {
@@ -1046,7 +1104,7 @@ function upload(file, card, mode) {
     failingSince: null, scanSince: null, lastResumeHeld: null, stuckResumes: 0, attempt: 0, timer: null, tick: null, stall: null, xhr: null,
     resumedAt: null, loaded: 0, why: '', finish: null, resumeNow: null,
   };
-  st.url = (withOffset, offset) => base + '?id=' + st.id + '&size=' + size + '&lastModified=' + file.lastModified
+  st.url = (withOffset, offset) => base + '?id=' + st.id + '&size=' + size + '&lastModified=' + file.lastModified + fq
     + (withOffset ? '&offset=' + offset : '') + (withOffset && mode ? '&mode=' + mode : '');
 
   const clearAlerts = () => {
@@ -1062,13 +1120,15 @@ function upload(file, card, mode) {
   const draw = (loaded) => {
     st.loaded = loaded;
     const done = st.held + loaded;
+    if (opts) opts.onProgress(done);
     saved.style.width = pctOf(st.held) + '%';
     bar.style.left = pctOf(st.held) + '%';
     bar.style.width = Math.max(0, pctOf(done) - pctOf(st.held)) + '%';
     pct.textContent = pctOf(done) + '%' + (st.resumedAt === null ? '' : ' · resumed at ' + st.resumedAt + '%');
     note.textContent = st.resumes ? resumedText(st.resumes) + ' · ' + fmtSize(done) + ' of ' + fmtSize(size) : (st.why || '');
   };
-  const end = () => { stopTimers(); const f = st.finish; st.finish = null; if (f) f(); };
+  // What happened, for a caller that wants to know (folder uploads do).
+  const end = (outcome) => { stopTimers(); const f = st.finish; st.finish = null; if (f) f(outcome || { kind: 'failed' }); };
 
   const succeed = (j) => {
     stopTimers(); clearAlerts();
@@ -1078,17 +1138,17 @@ function upload(file, card, mode) {
     note.textContent = st.resumes ? resumedText(st.resumes) + (j.scan === 'clean' ? ' · whole file scanned once it was complete' : '') : '';
     setTimeout(() => card.remove(), st.resumes ? 8000 : 2500);
     if (j.scan === 'skipped') say(`${file.name} was kept but not scanned: ${j.note}`, true);
-    end();
+    end({ kind: 'uploaded', status: 200, scan: j.scan });
   };
 
   // Stop for good (or until the person presses Retry). fail()'s Retry starts a
   // new upload with a new id; after a full disk the Retry button made in
   // xhr.onload keeps this id and continues (see retryContinues).
-  const stop = (message, retry = true, detail, kind) => {
+  const stop = (message, retry = true, detail, kind, outcome) => {
     stopTimers();
     card.classList.remove('lost');
     fail(card, pct, message, file, retry, detail, stopClass(kind));
-    end();
+    end(outcome);
   };
 
   // Throw away what the server holds (as far as we can tell) and begin again.
@@ -1107,7 +1167,7 @@ function upload(file, card, mode) {
   // or give up; never send the whole file again by itself when it all went.
   const unknownUpload = () => {
     const v = onUnknown({ allBytesSent: allBytesSent({ started: st.started, allSent: st.allSent, held: st.held, loaded: st.loaded, size }), restartedAlready: st.restarted });
-    if (v === 'check') { refresh(); stop('may already be saved; check the list', true, undefined, 'check'); }
+    if (v === 'check') { refresh(); stop('may already be saved; check the list', true, undefined, 'check', { kind: 'stopped' }); }
     else if (v === 'stop') stop('the server keeps forgetting this upload');
     else restartFresh('the file changed; starting again');
   };
@@ -1118,6 +1178,7 @@ function upload(file, card, mode) {
     if (st.failingSince === null) st.failingSince = Date.now();
     const safe = Math.min(size, st.held + st.loaded);
     card.classList.add('lost');
+    show();
     card.querySelector('.q-retry')?.remove();
     note.textContent = st.allSent
       ? 'all ' + fmtSize(size) + ' is on the server · waiting for the result'
@@ -1139,7 +1200,7 @@ function upload(file, card, mode) {
       // The first promise is long settled, so this run gets its own.
       b.onclick = () => { new Promise((r) => { st.finish = r; st.failingSince = null; st.attempt = 0; st.resumeNow(); }).then(refresh); };
       card.append(b);
-      end();
+      end({ kind: 'stopped' });
       return;
     }
     const delay = backoffDelay(st.attempt++, Math.random);
@@ -1164,7 +1225,7 @@ function upload(file, card, mode) {
     b.className = 'q-retry'; b.textContent = v.button;
     b.onclick = () => new Promise((r) => { st.finish = r; st.scanSince = null; checkAgain(); }).then(refresh);
     card.append(b);
-    end();
+    end({ kind: 'stopped' });
   };
 
   // The server holds no more than at the last resume, three times running.
@@ -1181,7 +1242,7 @@ function upload(file, card, mode) {
       clearAlerts(); resume();
     }).then(refresh);
     card.append(b);
-    end();
+    end({ kind: 'stopped' });
   };
 
   // HEAD, then the empty-body PUT at offset = size, with the same id.
@@ -1303,9 +1364,11 @@ function upload(file, card, mode) {
         fault('server unavailable');
       } else if (xhr.status === 422) {
         // A verdict, not a fault: retrying the same file cannot change it.
-        stop(j.threat ? `blocked: ${j.threat}` : 'blocked by scanner', false, j.reason);
+        const blocked = { kind: 'blocked', status: 422, reason: j.reason, threat: j.threat };
+        if (opts) end(blocked);          // the folder run shows its own card for it
+        else stop(j.threat ? `blocked: ${j.threat}` : 'blocked by scanner', false, j.reason, undefined, blocked);
       } else if (kind === 'verdict') {
-        stop('not scanned, rejected', true, j.detail);
+        stop('not scanned, rejected', true, j.detail, undefined, { kind: 'failed', status: xhr.status, reason: j.error });
       } else if (retryContinues({ status: xhr.status })) {
         // The disk is full; the server kept what arrived. Retry keeps this
         // upload's id and continues from the held bytes, not from 0.
@@ -1316,11 +1379,14 @@ function upload(file, card, mode) {
         b.className = 'q-retry'; b.textContent = 'Retry';
         b.onclick = () => new Promise((r) => { st.finish = r; Object.assign(st, retryReset()); clearAlerts(); resume(); }).then(refresh);
         card.append(b);
-        end();
+        end({ kind: 'failed', status: 507, reason: j.error });
       } else {
         let m = j.error || 'failed';
-        if (xhr.status === 409 && j.error === 'exists') m = 'already exists';
-        stop(m);
+        if (xhr.status === 409 && j.error === 'exists') {
+          if (opts) { end({ kind: 'skipped', status: 409 }); return; }   // already there: no card
+          m = 'already exists';
+        }
+        stop(m, true, undefined, undefined, { kind: 'failed', status: xhr.status, reason: j.error });
       }
     };
     if (shouldWatchStall(size - offset)) armStall();
@@ -1345,6 +1411,7 @@ const PARALLEL = 3;
 // new id, so it never depends on what an earlier attempt left behind. (After a
 // full disk, upload() adds its own Retry that keeps the id and continues.)
 function fail(card, pct, message, file, retry = true, detail, cls = 'err') {
+  if (card._opts && !card.isConnected) queue.append(card);
   card.classList.add(cls);
   pct.textContent = message;
   if (detail) {
@@ -1356,7 +1423,7 @@ function fail(card, pct, message, file, retry = true, detail, cls = 'err') {
   const again = document.createElement('button');
   again.className = 'q-retry';
   again.textContent = 'Retry';
-  again.onclick = () => upload(file, card, card.dataset.mode || undefined).then(refresh);
+  again.onclick = () => upload(file, card, card.dataset.mode || undefined, card._opts).then(refresh);
   card.append(again);
 }
 
@@ -1425,19 +1492,391 @@ const drop = $('drop');
   e.preventDefault(); if (ev === 'dragleave' && drop.contains(e.relatedTarget)) return;
   drop.classList.remove('over');
 }));
-drop.addEventListener('drop', (e) => {
-  const files = [...(e.dataTransfer?.files || [])];
-  if (files.length) uploadAll(files);
-});
+drop.addEventListener('drop', handleDrop);
 // The whole window accepts a drop too, so a file dropped slightly off target
 // does not open in the browser and lose the page.
 window.addEventListener('dragover', (e) => e.preventDefault());
 window.addEventListener('drop', (e) => {
   e.preventDefault();
   if (drop.contains(e.target)) return;
-  const files = [...(e.dataTransfer?.files || [])];
-  if (files.length) uploadAll(files);
+  handleDrop(e);
 });
+
+// --- folder upload ---------------------------------------------------------
+// A folder is read, shown in a panel for a last look, declared to the server in
+// one request, and then sent file by file through the same upload() as a single
+// file. One summary card stands for the whole run.
+let folderCfg = null;          // { maxDepth, maxFiles }, from /api/config
+let panel = null;              // the folder being looked at; nothing is sent yet
+let activeRun = null;          // from the first send until the summary is posted
+const fpanel = $('fpanel');
+const newId = () => newUploadId((a) => crypto.getRandomValues(a));
+
+async function ensureCfg() {
+  if (folderCfg) return true;
+  try {
+    const c = await (await fetch(api('api/config'))).json();
+    if (c.folderUpload) folderCfg = c.folderUpload;
+  } catch {}
+  return !!folderCfg;
+}
+
+const readBatch = (reader) => new Promise((res, rej) => reader.readEntries(res, rej));
+const entryFile = (en) => new Promise((res, rej) => en.file(res, rej));
+
+// Walks a dropped folder. readEntries hands back one batch at a time and only
+// an empty batch means the end. Files in a batch are read together, folders one
+// after another, so a deep tree does not open thousands of reads at once.
+async function walkEntry(en, path, ctx) {
+  if (!ctx.alive()) return;
+  if (en.isFile) {
+    try { const f = await entryFile(en); ctx.out.push({ path, size: f.size, file: f }); }
+    catch { ctx.bad.push({ path, reason: 'could not be read' }); }
+    ctx.progress(ctx.out.length);
+    return;
+  }
+  const reader = en.createReader();
+  let kids = 0;
+  for (;;) {
+    let batch;
+    try { batch = await readBatch(reader); }
+    catch { ctx.bad.push({ path: path + '/', reason: 'could not be read' }); return; }
+    if (!batch.length) break;
+    kids += batch.length;
+    await Promise.all(batch.filter((b) => b.isFile).map((b) => walkEntry(b, path + '/' + b.name, ctx)));
+    for (const d of batch.filter((b) => !b.isFile)) await walkEntry(d, path + '/' + d.name, ctx);
+    if (!ctx.alive()) return;
+  }
+  if (!kids) ctx.out.push({ path, dir: true, empty: true });
+}
+
+function recount(p) {
+  const r = classifyEntries(p.entries, { leaveOutHidden: p.hidden, maxDepth: folderCfg.maxDepth,
+    maxFiles: folderCfg.maxFiles, baseDepth: p.baseDepth });
+  r.leftOut.push(...p.bad);
+  p.result = r;
+}
+
+// A left-out folder row counts its files; an empty folder counts none.
+const leftOutCount = (rows) => rows.reduce((n, x) => n + (x.count !== undefined ? x.count : (x.path.endsWith('/') ? 0 : 1)), 0);
+
+// Every name below comes from the disk, so it is only ever set as text.
+function drawPanel() {
+  const p = panel;
+  if (!p) return;
+  fpanel.hidden = false;
+  $('fp-title').textContent = 'Upload folder “' + p.top + '”';
+  const go = $('fp-go');
+  $('fp-exists').textContent = p.exists ? 'Files are added to the folder that is already there' : '';
+  if (!p.result) {
+    $('fp-sum').textContent = 'Reading the folder… ' + folderNum(p.reading) + ' files so far';
+    $('fp-out').hidden = true; $('fp-check').textContent = ''; $('fp-why').textContent = '';
+    go.textContent = 'Upload'; go.disabled = true;
+    return;
+  }
+  const r = p.result, n = r.included.length;
+  const dest = (p.dir === '/' ? '' : p.dir) + '/' + p.top;
+  $('fp-sum').textContent = panelSummary(r, fmtSize) + ' → into ' + dest + '/';
+  const out = $('fp-out');
+  out.hidden = !r.leftOut.length;
+  if (r.leftOut.length) {
+    const lines = leftOutText(r.leftOut);
+    const shown = lines.slice(0, 12).join(', ') + (lines.length > 12 ? ' and ' + folderNum(lines.length - 12) + ' more' : '');
+    out.replaceChildren(strong('Left out: ' + folderPlural(r.leftOut.length, 'item', 'items')), txt(' — ' + shown));
+  }
+  let chk = '';
+  if (p.check === 'failed') chk = 'Could not check which files are already there. You can still upload.';
+  else if (p.check) {
+    const parts = [];
+    if (p.check.exists) parts.push(folderNum(p.check.exists) + ' already there, will be ' + (p.replace ? 'replaced' : 'skipped'));
+    if (p.check.refused) parts.push(folderNum(p.check.refused) + ' not accepted by the server, will be left out');
+    chk = parts.join(' · ');
+  }
+  $('fp-check').textContent = chk;
+  let why = p.fail;
+  if (!why && r.overFiles) why = 'This folder has ' + folderNum(n) + ' files; one folder upload takes at most ' + folderNum(folderCfg.maxFiles) + '. Leave some out or pick a smaller folder.';
+  if (!why && !n) why = 'There are no files to upload.';
+  $('fp-why').textContent = why;
+  go.textContent = 'Upload ' + folderPlural(n, 'file', 'files');
+  go.disabled = p.busy || !n || r.overFiles;
+}
+
+function closePanel(refocus) {
+  panel = null;
+  fpanel.hidden = true;
+  if (refocus) $('btn-folder').focus();
+}
+
+// Asks the server which of these files it would take, without declaring a run.
+// A failure is only a note; the button stays usable.
+async function advisory(p) {
+  const seq = ++p.seq;
+  p.check = null;
+  drawPanel();
+  const r = p.result;
+  if (!r.included.length || r.overFiles) return;
+  const body = { dir: p.dir, files: r.included.map((e) => e.path.split('/')) };
+  if (p.replace) body.mode = 'replace';
+  try {
+    const j = await post('folder-check', body);
+    if (panel !== p || seq !== p.seq) return;
+    p.check = { exists: j.files.filter((f) => f.status === 'exists').length, refused: j.files.filter((f) => f.status === 'refused').length };
+  } catch {
+    if (panel !== p || seq !== p.seq) return;
+    p.check = 'failed';
+  }
+  drawPanel();
+}
+
+function openFolder(top, read) {
+  if (activeRun) { say('A folder upload is still open. Continue or finish it first.', true); return; }
+  const p = { top, dir: cwd, baseDepth: cwd.split('/').filter(Boolean).length, entries: [], bad: [],
+    hidden: true, replace: false, result: null, check: null, seq: 0, busy: false, fail: '', exists: false,
+    reading: 0, tick: 0 };
+  panel = p;
+  $('fp-hidden').checked = true; $('fp-replace').checked = false;
+  drawPanel();
+  fpanel.focus();
+  fpanel.scrollIntoView({ block: 'nearest' });
+  exists(top).then((v) => { if (panel === p) { p.exists = v; drawPanel(); } });
+  const ctx = { out: p.entries, bad: p.bad, alive: () => panel === p,
+    progress: (n) => {
+      p.reading = n;
+      if (!p.tick) p.tick = setTimeout(() => { p.tick = 0; if (panel === p && !p.result) drawPanel(); }, 150);
+    } };
+  Promise.all([ensureCfg(), read(ctx)]).then(([ok]) => {
+    if (panel !== p) return;
+    if (!ok) { closePanel(); say('This server cannot take folder uploads.', true); return; }
+    recount(p); drawPanel(); advisory(p);
+  }).catch(() => {
+    if (panel !== p) return;
+    closePanel(); say('Could not read that folder.', true);
+  });
+}
+
+$('fp-hidden').onchange = (e) => {
+  const p = panel; if (!p) return;
+  p.hidden = e.target.checked; p.fail = '';
+  if (p.result) { recount(p); advisory(p); }
+};
+$('fp-replace').onchange = (e) => {
+  const p = panel; if (!p) return;
+  p.replace = e.target.checked; p.fail = '';
+  if (p.result) advisory(p);
+};
+$('fp-cancel').onclick = () => closePanel(true);
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && panel && !document.querySelector('dialog[open]')) closePanel(true);
+});
+
+$('btn-folder').onclick = () => {
+  if (activeRun) { say('A folder upload is still open. Continue or finish it first.', true); return; }
+  $('folder-picker').click();
+};
+$('folder-picker').onchange = (e) => {
+  const files = [...e.target.files];
+  e.target.value = '';
+  if (!files.length) return;
+  if (!files[0].webkitRelativePath) { uploadAll(files); return; }
+  openFolder(files[0].webkitRelativePath.split('/')[0], async (ctx) => {
+    for (const f of files) ctx.out.push({ path: f.webkitRelativePath, size: f.size, file: f });
+  });
+};
+
+// The drop handlers call this. webkitGetAsEntry has to be asked of every item
+// before anything is awaited, or the browser takes the items back.
+function handleDrop(e) {
+  const dt = e.dataTransfer;
+  if (!dt) return;
+  const files = [...(dt.files || [])];
+  const ents = [...(dt.items || [])].filter((i) => i.kind === 'file')
+    .map((i) => (typeof i.webkitGetAsEntry === 'function' ? i.webkitGetAsEntry() : null));
+  const dirs = ents.filter((en) => en && en.isDirectory).length;
+  if (!dirs) { if (files.length) uploadAll(files); return; }
+  if (ents.length > 1) { say('Drop one folder at a time, or only files', true); return; }
+  openFolder(ents[0].name, (ctx) => walkEntry(ents[0], ents[0].name, ctx));
+}
+
+// Declares the run. A fresh id for the second try: a run id can be declared
+// once, and the first answer may have been lost after the server took it.
+async function declareRun(p) {
+  const body = { dir: p.dir, files: p.result.included.map((e) => e.path.split('/')) };
+  if (p.replace) body.mode = 'replace';
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const id = newId();
+    let r, j;
+    try {
+      r = await fetch(api('api/folder-check'), { method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ ...body, folder: id }) });
+      j = await asJson(r);
+    } catch { continue; }
+    if (r.ok) return { id, files: j.files };
+    if (r.status < 500) return { error: j.error || 'the server did not accept this folder' };
+  }
+  return null;
+}
+
+$('fp-go').onclick = async () => {
+  const p = panel;
+  if (!p || !p.result || p.busy || !p.result.included.length || p.result.overFiles) return;
+  p.busy = true; p.fail = ''; drawPanel();
+  const d = await declareRun(p);
+  if (panel !== p) return;
+  p.busy = false;
+  if (!d || d.error) {
+    p.fail = d ? d.error : 'could not reach the server; try again';
+    drawPanel();
+    return;
+  }
+  closePanel();
+  startRun(p, d);
+};
+
+// --- the run ---------------------------------------------------------------
+function startRun(p, d) {
+  const files = [];
+  let refused = 0;
+  p.result.included.forEach((e, i) => {
+    const s = d.files[i] && d.files[i].status;
+    if (s !== 'ok' && s !== 'exists') { refused++; return; }
+    const segs = e.path.split('/');
+    files.push({ path: e.path, segs, file: e.file, size: e.size, exists: s === 'exists', hidden: segs.some(isHiddenOrSystem) });
+  });
+  if (!files.length) { say('The server did not accept any of these files.', true); return; }
+  const run = activeRun = {
+    id: d.id, dir: p.dir, top: p.top, files, total: files.length, replace: p.replace, leaveOutHidden: p.hidden,
+    totalBytes: files.reduce((n, f) => n + f.size, 0),
+    finished: new Set(), failed: new Set(), counts: { uploaded: 0, blocked: 0, skipped: 0 },
+    saved: 0, doneBytes: 0, hiddenUp: 0, cur: new Map(), working: true, forgot: false,
+    leftOut: leftOutCount(p.result.leftOut) + refused, lastRefresh: 0, raf: 0, card: null,
+  };
+  const c = run.card = document.createElement('div');
+  c.className = 'q';
+  c.innerHTML = '<div class="q-name"></div><div class="q-pct"></div><div class="q-bar"><b></b><i></i></div>'
+    + '<div class="q-note q-line"></div><div class="q-note q-hid"></div><div class="q-note q-msg"></div>';
+  queue.prepend(c);
+  // Files the server already has are not sent at all unless they are to be replaced.
+  if (!run.replace) for (const f of files) if (f.exists) noteOutcome(run, f, { kind: 'skipped' });
+  work(run, files.filter((f) => !run.finished.has(f.path)));
+}
+
+function noteOutcome(run, f, o) {
+  if (run.finished.has(f.path)) return;
+  const dup = o.status === 400 && o.reason === 'already uploaded in this folder upload';
+  if (o.kind === 'uploaded') { run.counts.uploaded++; run.saved += f.size; if (f.hidden) run.hiddenUp++; }
+  else if (o.kind === 'skipped' || dup) run.counts.skipped++;
+  else if (o.kind === 'blocked') { run.counts.blocked++; blockedCard(f, o); }
+  else {
+    if (o.status === 400 && o.reason === 'unknown folder upload') run.forgot = true;
+    run.failed.add(f.path);
+    return;
+  }
+  run.finished.add(f.path);
+  run.failed.delete(f.path);
+  run.doneBytes += f.size;
+}
+
+// Its own red card, so it stays in view after the summary moves on.
+function blockedCard(f, o) {
+  const c = document.createElement('div');
+  c.className = 'q err';
+  c.innerHTML = '<div class="q-name"></div><div class="q-pct">blocked</div><div class="q-bar"><b></b><i></i></div><div class="q-note"></div>';
+  c.querySelector('.q-name').textContent = f.path;
+  c.querySelector('.q-note').textContent = 'ICAP: ' + (o.threat || o.reason || 'blocked') + ' (deleted, not stored)';
+  queue.append(c);
+}
+
+function drawRun(run) {
+  let flying = 0;
+  for (const v of run.cur.values()) flying += v;
+  const done = Math.min(run.totalBytes, run.doneBytes + flying);
+  const pc = run.totalBytes ? Math.floor(done / run.totalBytes * 100) : Math.floor(run.finished.size / run.total * 100);
+  const c = run.card;
+  const left = run.total - run.finished.size;
+  c.querySelector('.q-name').textContent = summaryTitle(run.top, run.working ? Math.min(run.total, run.finished.size + 1) : run.finished.size, run.total);
+  c.querySelector('.q-pct').textContent = pc + '%';
+  c.querySelector('.q-bar i').style.width = pc + '%';
+  c.querySelector('.q-line').textContent = summaryLine({ doneBytes: done, totalBytes: run.totalBytes,
+    uploaded: run.counts.uploaded, blocked: run.counts.blocked, skipped: run.counts.skipped,
+    failed: run.working ? run.failed.size : left, scanOn }, fmtSize);
+  c.querySelector('.q-hid').textContent = !run.leaveOutHidden && run.hiddenUp ? hiddenNote(run.hiddenUp) : '';
+  c.querySelector('.q-msg').textContent = run.forgot
+    ? 'The server no longer knows this folder upload, so it cannot go on. Finish it and start again.' : '';
+}
+
+function work(run, list) {
+  run.working = true;
+  drawRun(run);
+  const q = [...list];
+  const worker = async () => {
+    while (q.length && !run.forgot) {
+      const f = q.shift();
+      let o;
+      try {
+        o = await upload(f.file, null, run.replace ? 'replace' : undefined, {
+          segments: f.segs, dir: run.dir, folder: run.id,
+          onProgress: (n) => {
+            run.cur.set(f.path, n);
+            if (!run.raf) run.raf = requestAnimationFrame(() => { run.raf = 0; drawRun(run); });
+          },
+        });
+      } catch { o = { kind: 'failed' }; }
+      run.cur.delete(f.path);
+      noteOutcome(run, f, o);
+      drawRun(run);
+      // The folder shows up in the list once its first file lands, and now and
+      // then after that, so the "uploading" tag can be seen.
+      if (o.kind === 'uploaded' && Date.now() - run.lastRefresh > 10000) { run.lastRefresh = Date.now(); refresh(); }
+    }
+  };
+  return Promise.all(Array.from({ length: Math.min(PARALLEL, q.length) }, worker)).then(() => {
+    run.working = false;
+    drawRun(run);
+    if (run.total === run.finished.size) return closeRun(run);
+    offerContinue(run);
+  });
+}
+
+function offerContinue(run) {
+  const c = run.card, left = run.total - run.finished.size;
+  c.classList.add('err');
+  $('fp-live').textContent = 'Folder ' + run.top + ': ' + folderPlural(left, 'file is', 'files are') + ' not finished.';
+  const box = document.createElement('div');
+  box.className = 'q-btns';
+  const mk = (label, fn) => {
+    const b = document.createElement('button');
+    b.className = 'q-retry'; b.textContent = label;
+    b.onclick = () => { box.remove(); fn(); };
+    box.append(b);
+  };
+  if (!run.forgot) mk('Continue with ' + folderPlural(left, 'unfinished file', 'unfinished files'), () => {
+    // Cards left by files that stopped would be doubles of what is about to be sent.
+    for (const el of [...queue.children]) if (el._opts) el.remove();
+    c.classList.remove('err');
+    work(run, run.files.filter((f) => !run.finished.has(f.path)));
+  });
+  mk('Finish', () => closeRun(run));
+  c.append(box);
+}
+
+// The one summary line for the activity log, then the list.
+async function closeRun(run) {
+  const unfinished = run.total - run.finished.size;
+  run.working = false;
+  try {
+    await post('folder-done', { folder: run.id, dir: run.dir, name: run.top, files: run.total,
+      uploaded: run.counts.uploaded, blocked: run.counts.blocked, skipped: run.counts.skipped,
+      failed: unfinished, bytes: run.saved, leftOut: run.leftOut });
+  } catch { say('The folder is uploaded, but its summary line could not be saved.', true); }
+  activeRun = null;
+  drawRun(run);
+  run.card.classList.toggle('done', !unfinished);
+  run.card.classList.toggle('err', !!unfinished);
+  $('fp-live').textContent = 'Folder ' + run.top + ' finished: ' + folderNum(run.counts.uploaded) + ' uploaded, '
+    + folderNum(run.counts.blocked) + ' blocked, ' + folderNum(run.counts.skipped) + ' skipped'
+    + (unfinished ? ', ' + folderNum(unfinished) + ' not finished.' : '.');
+  refresh();
+}
 
 $('btn-pick').onclick = () => $('picker').click();
 $('picker').onchange = (e) => { uploadAll([...e.target.files]); e.target.value = ''; };
@@ -1447,6 +1886,7 @@ fetch(api('api/config')).then(r => r.json()).then(c => {
   if (c.title) { document.title = c.title; $('title').textContent = c.title; }
   if (c.subtitle) $('subtitle').textContent = c.subtitle;
   if (c.root) $('rootname').textContent = c.root;
+  if (c.folderUpload) folderCfg = c.folderUpload;
   $('btn-activity').hidden = $('logstate').hidden = !c.activityLog;
 }).catch(() => {});
 
