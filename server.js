@@ -254,7 +254,7 @@ function logActivity(req, action, fields = {}) {
 
 const ACTIVITY_TYPES = {
   all: null,
-  uploads: ['upload'],
+  uploads: ['upload', 'upload_folder'],
   downloads: ['download', 'download_zip'],
   changes: ['delete', 'rename', 'mkdir'],
   blocked: ['upload_blocked', 'upload_scan_error'],
@@ -1239,6 +1239,24 @@ async function folderCheck(req, res) {
   return json(res, 200, { files: out, maxDepth: FOLDER_CAPS.maxDepth, maxFiles: FOLDER_CAPS.maxFiles });
 }
 
+// The closing summary of a folder upload, written as one log line. The run id
+// is only used to find the run and is never logged.
+async function folderDone(req, res) {
+  const body = await readJson(req);
+  const no = () => refuse(req, res, 'upload_folder', 400, 'bad folder summary');
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return no();
+  const { folder, dir, name } = body;
+  if (!(typeof folder === 'string' && ID_RE.test(folder))) return no();
+  const base = typeof dir === 'string' ? safe(dir) : null;
+  const clean = safeName(name);
+  if (!base || !clean || isPartialName(clean)) return no();
+  const counts = {};
+  for (const k of ['files', 'uploaded', 'blocked', 'skipped', 'failed', 'bytes', 'leftOut']) counts[k] = body[k];
+  if (!folderRuns.close(folder, counts, FOLDER_CAPS.maxFiles).ok) return no();
+  logActivity(req, 'upload_folder', { path: relPath(path.join(base, clean)), ...counts });
+  return json(res, 200, { ok: true });
+}
+
 async function upload(req, res, rel, q) {
   const mode = q.mode;
   let full = safe(rel);
@@ -1713,6 +1731,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'POST' && p === '/api/folder-check') return await folderCheck(req, res);
+    if (req.method === 'POST' && p === '/api/folder-done') return await folderDone(req, res);
 
     if (req.method === 'GET') return await serveStatic(res, p);
     json(res, 405, { error: 'method not allowed' });
@@ -1720,7 +1739,7 @@ const server = http.createServer(async (req, res) => {
     const code = err.status || (err instanceof SyntaxError ? 400 : 500);
     // Validation and bad-JSON refusals on the state-changing routes.
     const attempted = { '/api/settings': req.method === 'PUT' && 'settings', '/api/delete': 'delete',
-      '/api/rename': 'rename', '/api/mkdir': 'mkdir' }[p];
+      '/api/rename': 'rename', '/api/mkdir': 'mkdir', '/api/folder-done': 'upload_folder' }[p];
     if (code === 413 && !res.headersSent) {
       logActivity(req, attempted || (p === '/api/zip' ? 'zip' : 'request'), { result: 'rejected', reason: 'body too large' });
       return replyAndClose(req, res, 413, { error: 'body too large' });

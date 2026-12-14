@@ -421,3 +421,118 @@ for (const leaveAfter of [0, 300]) test(`a client that leaves ${leaveAfter} ms a
   assert.equal(r.status, 400);
   assert.equal(fs.readFileSync(path.join(s.root, 'a.txt'), 'utf8'), 'slow scan');
 });
+
+// --- the check's limits, and the closing summary -------------------------------
+
+test('folder-check answers 413 over 1 MB and 400 over the file cap, creating nothing', async () => {
+  const s = await start({ FOLDER_UPLOAD_MAX_FILES: '3' });
+  const big = await s.call('/api/folder-check', { method: 'POST', body: JSON.stringify({ dir: '/', files: [['a.txt']], pad: 'x'.repeat(1024 * 1024) }) });
+  assert.equal(big.status, 413);
+  const over = await declare(s, newId(), [['a'], ['b'], ['c'], ['d']]);
+  assert.equal(over.status, 400);
+  assert.equal((await over.json()).error, 'too many files in one folder upload');
+  assert.equal((await declare(s, newId(), [['a'], ['b'], ['c']])).status, 200);
+  assert.deepEqual(names(s.root), []);
+});
+
+const done = (s, body) => s.call('/api/folder-done', { method: 'POST', body: typeof body === 'string' ? body : JSON.stringify(body) });
+const COUNTS = { files: 3, uploaded: 2, blocked: 1, skipped: 0, failed: 0, bytes: 1234, leftOut: 4 };
+const doneRejected = (s) => s.lines().filter((l) => l.action === 'upload_folder' && l.result === 'rejected');
+
+test('folder-done writes one upload_folder line with the counts and answers ok', async () => {
+  const s = await start();
+  const folder = newId();
+  await declare(s, folder, [['d', 'a.txt'], ['d', 'b.txt'], ['d', 'c.txt']]);
+  const r = await done(s, { folder, dir: '/', name: 'd', ...COUNTS });
+  assert.equal(r.status, 200);
+  assert.deepEqual(await r.json(), { ok: true });
+  const l = s.lines().filter((x) => x.action === 'upload_folder');
+  assert.equal(l.length, 1);
+  assert.equal(l[0].path, '/d');
+  for (const k of Object.keys(COUNTS)) assert.equal(l[0][k], COUNTS[k]);
+  assert.equal(l[0].result, undefined);
+  assert.equal(doneRejected(s).length, 0);
+});
+
+test('folder-done puts the folder under its directory in the logged path', async () => {
+  const s = await start();
+  fs.mkdirSync(path.join(s.root, 'up'));
+  const folder = newId();
+  await s.call('/api/folder-check', { method: 'POST', body: JSON.stringify({ dir: '/up', files: [['d', 'a.txt']], folder }) });
+  assert.equal((await done(s, { folder, dir: '/up', name: 'd', ...COUNTS, files: 1, uploaded: 1, blocked: 0 })).status, 200);
+  assert.equal(s.lines().find((x) => x.action === 'upload_folder').path, '/up/d');
+});
+
+test('folder-done refuses bad summaries with a 400 and a rejected line', async () => {
+  const s = await start({ FOLDER_UPLOAD_MAX_FILES: '10' });
+  const good = { dir: '/', name: 'd', ...COUNTS };
+  const declared = async (n = 3) => {
+    const folder = newId();
+    await declare(s, folder, Array.from({ length: n }, (_, i) => ['d', `f${i}.txt`]));
+    return folder;
+  };
+  const bad = [
+    ['negative', { ...good, uploaded: -1 }],
+    ['fraction', { ...good, bytes: 1.5 }],
+    ['string', { ...good, failed: '0' }],
+    ['missing count', (({ leftOut, ...r }) => r)(good)],
+    ['count over the cap', { ...good, files: 11 }],
+    ['more sent than declared', { ...good, uploaded: 2, blocked: 1, skipped: 1 }],
+    ['name with dots', { ...good, name: '../x' }],
+    ['name with a slash', { ...good, name: 'a/b' }],
+    ['partial name', { ...good, name: 'a.part' }],
+    ['no name', (({ name, ...r }) => r)(good)],
+    ['no dir', (({ dir, ...r }) => r)(good)],
+    ['dir outside', { ...good, dir: { x: 1 } }],
+  ];
+  for (const [label, body] of bad) {
+    const before = doneRejected(s).length;
+    const r = await done(s, { folder: await declared(), ...body });
+    assert.equal(r.status, 400, label);
+    assert.equal((await r.json()).error, 'bad folder summary', label);
+    assert.equal(doneRejected(s).length, before + 1, label);
+  }
+  const unknown = await done(s, { folder: newId(), ...good });
+  assert.equal(unknown.status, 400);
+  const noId = await done(s, { folder: 'nope', ...good });
+  assert.equal(noId.status, 400);
+  const notJson = await done(s, '{nope');
+  assert.equal(notJson.status, 400);
+  assert.equal(s.lines().filter((l) => l.action === 'upload_folder' && !l.result).length, 0);
+  assert.equal(doneRejected(s).length, bad.length + 3);
+});
+
+test('folder-done closes a run once: a second done for it is refused', async () => {
+  const s = await start();
+  const folder = newId();
+  await declare(s, folder, [['d', 'a.txt']]);
+  const body = { folder, dir: '/', name: 'd', ...COUNTS, files: 1, uploaded: 1, blocked: 0 };
+  assert.equal((await done(s, body)).status, 200);
+  assert.equal((await done(s, body)).status, 400);
+  assert.equal(s.lines().filter((l) => l.action === 'upload_folder' && !l.result).length, 1);
+  assert.equal(doneRejected(s).length, 1);
+});
+
+test('the log after a full folder run never holds the run id or an upload id', async () => {
+  const s = await start();
+  const folder = newId(), ids = [newId(), newId()];
+  await declare(s, folder, [['d', 'a.txt'], ['d', 'b.txt']]);
+  assert.equal((await putFile(s, 'd/a.txt', Buffer.from('one'), ids[0], folder)).status, 200);
+  assert.equal((await putFile(s, 'd/b.txt', Buffer.from('two'), ids[1], folder)).status, 200);
+  const counts = { files: 2, uploaded: 2, blocked: 0, skipped: 0, failed: 0, bytes: 6, leftOut: 0 };
+  assert.equal((await done(s, { folder, dir: '/', name: 'd', ...counts })).status, 200);
+  // A refused summary must not echo the run id either.
+  assert.equal((await done(s, { folder, dir: '/', name: 'd', ...counts })).status, 400);
+  const text = fs.readFileSync(s.logFile, 'utf8');
+  assert.ok(text.includes('"upload_folder"'));
+  for (const id of [folder, ...ids]) assert.ok(!text.includes(id), id);
+});
+
+test('activity type uploads includes the folder line', async () => {
+  const s = await start();
+  const folder = newId();
+  await declare(s, folder, [['d', 'a.txt']]);
+  await done(s, { folder, dir: '/', name: 'd', ...COUNTS, files: 1, uploaded: 1, blocked: 0 });
+  const j = await (await s.call('/api/activity?type=uploads')).json();
+  assert.ok(j.items.some((e) => e.action === 'upload_folder' && e.path === '/d'));
+});
