@@ -1,0 +1,361 @@
+// Folder uploads: the strict upload route (folder=), the check that declares a
+// run, the symlink guard and the caps in /api/config. Server runs as a child process.
+import { test, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import net from 'node:net';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import http from 'node:http';
+import crypto from 'node:crypto';
+
+const SERVER = path.join(import.meta.dirname, '..', 'server.js');
+const UA = 'pigeon-test/1.0';
+const procs = [], dirs = [], servers = [];
+
+const freePort = () => new Promise((res) => {
+  const s = net.createServer().listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => res(port)); });
+});
+
+async function start(env = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pd-'));
+  dirs.push(dir);
+  const port = await freePort();
+  const proc = spawn(process.execPath, [SERVER], {
+    env: { ...process.env, REPO_ROOT: path.join(dir, 'files'), SETTINGS_FILE: path.join(dir, 'state', 'settings.json'),
+           PORT: String(port), HOST: '127.0.0.1', ...env },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  procs.push(proc);
+  let err = '', out = '';
+  proc.stderr.on('data', (d) => { err += d; });
+  await new Promise((res, rej) => {
+    proc.stdout.on('data', (d) => { out += d; if (String(d).includes('serving')) res(); });
+    proc.on('exit', () => rej(new Error('server exited: ' + err)));
+  });
+  fs.mkdirSync(path.join(dir, 'state'), { recursive: true });
+  const base = `http://127.0.0.1:${port}`;
+  const logFile = path.join(dir, 'state', 'activity.log');
+  const call = (p, o = {}) => fetch(base + p, { ...o, headers: { 'user-agent': UA, ...o.headers } });
+  const lines = () => fs.existsSync(logFile)
+    ? fs.readFileSync(logFile, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
+  return { dir, root: path.join(dir, 'files'), port, logFile, call, lines, proc, alive: () => proc.exitCode === null };
+}
+
+// A fake ICAP server that answers every scan with `reply` (204 means clean).
+function icap(reply = 'ICAP/1.0 204 No Content\r\n\r\n') {
+  const server = net.createServer((sock) => {
+    sock.on('error', () => {});
+    let buf = Buffer.alloc(0);
+    sock.on('data', (c) => {
+      buf = Buffer.concat([buf, c]);
+      const he = buf.indexOf('\r\n\r\n');
+      if (he === -1) return;
+      const off = Number(/req-body=(\d+)/.exec(buf.subarray(0, he).toString('latin1'))[1]);
+      if (!buf.includes('\r\n0\r\n\r\n', he + 4 + off)) return;
+      buf = Buffer.alloc(0);
+      sock.write(reply);
+    });
+  });
+  servers.push(server);
+  return new Promise((res) => server.listen(0, '127.0.0.1', () => res(server.address().port)));
+}
+const BLOCK = 'ICAP/1.0 200 OK\r\nX-Response-Info: Blocked\r\nX-Response-Desc: Malware found\r\n' +
+  'X-Infection-Found: Type=0; Resolution=2; Threat=EICAR-Test;\r\nEncapsulated: res-hdr=0, res-body=10\r\n\r\n';
+async function scanner(s, port) {
+  const r = await s.call('/api/settings', { method: 'PUT', body: JSON.stringify({ icap: { enabled: true, host: '127.0.0.1', port } }) });
+  assert.equal(r.status, 200);
+}
+
+after(() => {
+  for (const p of procs) p.kill();
+  for (const sv of servers) sv.close();
+  for (const d of dirs) fs.rmSync(d, { recursive: true, force: true });
+});
+
+const newId = () => crypto.randomBytes(16).toString('hex');
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// The exact request-target goes on the wire: fetch would fold ".." and "\".
+function raw(s, method, target, body = null, headers = {}) {
+  return new Promise((resolve, reject) => {
+    const h = { 'user-agent': UA, ...headers };
+    if (body !== null && h['content-length'] === undefined) h['content-length'] = body.length;
+    const req = http.request({ host: '127.0.0.1', port: s.port, method, path: target, headers: h }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8');
+        let json = null; try { json = JSON.parse(text); } catch {}
+        resolve({ status: res.statusCode, json, text, headers: res.headers });
+      });
+    });
+    req.on('error', reject);
+    req.end(body);
+  });
+}
+const q = (id, size, lm, folder, extra = '') => `?id=${id}&size=${size}&lastModified=${lm}${folder ? `&folder=${folder}` : ''}${extra}`;
+const putFile = (s, rel, buf, id, folder, extra = '', lm = 1000) =>
+  raw(s, 'PUT', `/api/upload/${rel}${q(id, buf.length, lm, folder, extra)}`, buf);
+const declare = (s, folder, files, extra = {}) => s.call('/api/folder-check', { method: 'POST', body: JSON.stringify({ dir: '/', files, folder, ...extra }) });
+const split = (rel) => rel.split('/');
+const walk = (d, out = []) => {
+  for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+    const f = path.join(d, e.name);
+    e.isDirectory() ? walk(f, out) : out.push(f);
+  }
+  return out;
+};
+const names = (root) => walk(root).map((f) => path.relative(root, f)).sort();
+const rejected = (s) => s.lines().filter((l) => l.action === 'upload' && l.result === 'rejected');
+
+// --- config and the check ----------------------------------------------------
+
+test('config reports the folder caps: defaults, and the environment overrides them', async () => {
+  const a = await start();
+  assert.deepEqual((await (await a.call('/api/config')).json()).folderUpload, { maxDepth: 16, maxFiles: 5000 });
+  const b = await start({ FOLDER_UPLOAD_MAX_DEPTH: '3', FOLDER_UPLOAD_MAX_FILES: '7' });
+  assert.deepEqual((await (await b.call('/api/config')).json()).folderUpload, { maxDepth: 3, maxFiles: 7 });
+});
+
+test('folder-check reports ok, exists and refused in one call and creates nothing', async () => {
+  const s = await start();
+  fs.mkdirSync(path.join(s.root, 'a'));
+  fs.writeFileSync(path.join(s.root, 'a', 'old.txt'), 'x');
+  const r = await declare(s, newId(), [['a', 'old.txt'], ['new', 'deep', 'n.txt'], ['a', 'x.part'], ['..', 'x']]);
+  assert.equal(r.status, 200);
+  const j = await r.json();
+  assert.deepEqual(j.files, [{ status: 'exists' }, { status: 'ok' },
+    { status: 'refused', reason: 'bad filename' }, { status: 'refused', reason: 'bad path' }]);
+  assert.equal(j.maxDepth, 16);
+  assert.deepEqual(names(s.root), ['a/old.txt']);
+  assert.ok(!fs.existsSync(path.join(s.root, 'new')));
+});
+
+test('folder-check refuses a second declaration of a run, and a malformed one', async () => {
+  const s = await start();
+  const id = newId();
+  assert.equal((await declare(s, id, [['a.txt']])).status, 200);
+  const again = await declare(s, id, [['a.txt']]);
+  assert.equal(again.status, 400);
+  assert.equal((await again.json()).error, 'folder upload already declared');
+  assert.equal((await declare(s, 'nope', [['a.txt']])).status, 400);
+  assert.equal((await declare(s, newId(), [['a.txt'], 'b.txt'])).status, 400);
+  assert.equal((await declare(s, newId(), [['a.txt']], { mode: 'keep' })).status, 400);
+});
+
+// --- the strict route ---------------------------------------------------------
+
+test('a nested file in a declared run creates its folders and arrives byte for byte', async () => {
+  const s = await start();
+  const folder = newId(), buf = crypto.randomBytes(200 * 1024);
+  await declare(s, folder, [split('a/b/c.txt')]);
+  const r = await putFile(s, 'a/b/c.txt', buf, newId(), folder);
+  assert.equal(r.status, 200);
+  assert.equal(r.json.name, 'c.txt');
+  assert.ok(fs.readFileSync(path.join(s.root, 'a', 'b', 'c.txt')).equals(buf));
+  assert.deepEqual(names(s.root), ['a/b/c.txt']);
+});
+
+test('an existing file is a 409 and untouched without a mode; replace overwrites it', async () => {
+  const s = await start();
+  fs.mkdirSync(path.join(s.root, 'a'));
+  fs.writeFileSync(path.join(s.root, 'a', 'f.txt'), 'old');
+  const folder = newId();
+  await declare(s, folder, [split('a/f.txt')]);
+  const r = await putFile(s, 'a/f.txt', Buffer.from('new!'), newId(), folder);
+  assert.equal(r.status, 409);
+  assert.equal(fs.readFileSync(path.join(s.root, 'a', 'f.txt'), 'utf8'), 'old');
+  const r2 = await putFile(s, 'a/f.txt', Buffer.from('new!'), newId(), folder, '&mode=replace');
+  assert.equal(r2.status, 200);
+  assert.equal(fs.readFileSync(path.join(s.root, 'a', 'f.txt'), 'utf8'), 'new!');
+});
+
+test('a blocked file is a 422, and neither the file nor a .part is left', async () => {
+  const s = await start();
+  await scanner(s, await icap(BLOCK));
+  const folder = newId();
+  await declare(s, folder, [split('a/b/bad.bin')]);
+  const r = await putFile(s, 'a/b/bad.bin', Buffer.from('payload'), newId(), folder);
+  assert.equal(r.status, 422);
+  assert.equal(r.json.error, 'blocked');
+  assert.ok(!fs.existsSync(path.join(s.root, 'a', 'b', 'bad.bin')));
+  assert.deepEqual(names(s.root), []);
+});
+
+test('odd paths are refused with a 400, written nowhere and logged', async () => {
+  const s = await start();
+  const folder = newId();
+  await declare(s, folder, [['ok.txt']]);
+  const odd = ['a/..%2fx', 'a/%2e%2e/x', 'a%2Fb', 'a\\b', 'a/%5Cb', 'x.part', 'a/%252e%252e/x',
+    Array(18).join('d/') + 'f.txt', 'a/b%zz', 'undeclared.txt'];
+  let n = 0;
+  for (const rel of odd) {
+    const r = await raw(s, 'PUT', `/api/upload/${rel}${q(newId(), 2, 1, folder)}`, Buffer.from('hi'));
+    assert.equal(r.status, 400, `${rel} -> ${r.status} ${r.text}`);
+    assert.equal(rejected(s).length, ++n, rel);
+  }
+  assert.ok(s.alive());
+  assert.deepEqual(names(s.root), []);
+  assert.deepEqual(names(s.dir).filter((f) => f.startsWith('files/')), []);
+  assert.ok(!fs.existsSync(path.join(s.dir, 'x')));
+});
+
+test('a folder request whose path is not under /api/upload/ once folded is refused', async () => {
+  const s = await start();
+  const folder = newId();
+  await declare(s, folder, [['x.txt']]);
+  for (const target of [`/api/upload/../upload/x.txt${q(newId(), 2, 1, folder)}`, `/api/%2e%2e/api/upload/x.txt${q(newId(), 2, 1, folder)}`]) {
+    const r = await raw(s, 'PUT', target, Buffer.from('hi'));
+    assert.equal(r.status, 400, target);
+  }
+  assert.deepEqual(names(s.root), []);
+});
+
+test('a folder request without an id, or with an unknown run, is refused', async () => {
+  const s = await start();
+  const folder = newId();
+  await declare(s, folder, [['a.txt']]);
+  let r = await raw(s, 'PUT', `/api/upload/a.txt?folder=${folder}`, Buffer.from('hi'));
+  assert.equal(r.status, 400);
+  r = await putFile(s, 'a.txt', Buffer.from('hi'), newId(), newId());
+  assert.equal(r.status, 400);
+  assert.equal(r.json.error, 'unknown folder upload');
+  assert.deepEqual(names(s.root), []);
+});
+
+test('a HEAD with an odd path under folder= is a bare 400', async () => {
+  const s = await start();
+  const r = await raw(s, 'HEAD', `/api/upload/a/..%2fx${q(newId(), 2, 1, newId())}`);
+  assert.equal(r.status, 400);
+  assert.equal(r.text, '');
+});
+
+test('a finished path cannot be sent again under a new upload id', async () => {
+  const s = await start();
+  const folder = newId();
+  await declare(s, folder, [['a.txt']]);
+  assert.equal((await putFile(s, 'a.txt', Buffer.from('one'), newId(), folder)).status, 200);
+  const r = await putFile(s, 'a.txt', Buffer.from('two'), newId(), folder, '&mode=replace');
+  assert.equal(r.status, 400);
+  assert.equal(r.json.error, 'already uploaded in this folder upload');
+  assert.equal(fs.readFileSync(path.join(s.root, 'a.txt'), 'utf8'), 'one');
+});
+
+test('a folder that is a symlink out of the root, or a file, is refused and nothing is written', async () => {
+  const s = await start();
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'pd-out-'));
+  dirs.push(outside);
+  const folder = newId();
+  // Declared while the paths were still free, then swapped for the real thing.
+  await declare(s, folder, [split('link/x.txt'), split('f/x.txt'), split('ok/y.txt')]);
+  fs.symlinkSync(outside, path.join(s.root, 'link'));
+  fs.writeFileSync(path.join(s.root, 'f'), 'a file');
+  for (const rel of ['link/x.txt', 'f/x.txt']) {
+    const r = await putFile(s, rel, Buffer.from('hi'), newId(), folder);
+    assert.equal(r.status, 400, rel);
+    assert.equal(r.json.error, 'bad path');
+  }
+  assert.deepEqual(fs.readdirSync(outside), []);
+  assert.deepEqual(names(s.root), ['f', 'link']);
+  // The check refuses the same paths up front.
+  const c = await (await declare(s, newId(), [split('link/x.txt'), split('f/x.txt')])).json();
+  assert.deepEqual(c.files.map((f) => f.status), ['refused', 'refused']);
+  // A symlink that stays inside the root is fine.
+  fs.mkdirSync(path.join(s.root, 'real'));
+  fs.symlinkSync(path.join(s.root, 'real'), path.join(s.root, 'ok'));
+  assert.equal((await putFile(s, 'ok/y.txt', Buffer.from('hi'), newId(), folder)).status, 200);
+});
+
+// --- the plain route is as it was ----------------------------------------------
+
+test('without folder= the odd paths behave exactly as they always did', async () => {
+  const s = await start();
+  // What main answered for each, in this order, on an empty root.
+  const expect = [
+    ['a/..%2fx', 200], ['a/%2e%2e/x', 409], ['a%2Fb', 200], ['a\\b', 409],
+    ['x.part', 400], ['d/x.part', 400],
+  ];
+  for (const [rel, status] of expect) {
+    const r = await raw(s, 'PUT', `/api/upload/${rel}`, Buffer.from('hi'));
+    assert.equal(r.status, status, rel);
+  }
+  assert.equal((await raw(s, 'PUT', '/api/upload/' + Array(18).join('d/') + 'f.txt', Buffer.from('hi'))).status, 200);
+  assert.deepEqual(names(s.root), ['a/b', 'd/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/d/f.txt', 'x']);
+  assert.equal(rejected(s).length, 4);   // two exists, two bad filename
+});
+
+test('a plain nested upload with no id still creates its folders', async () => {
+  const s = await start();
+  const r = await raw(s, 'PUT', '/api/upload/p/q/r.txt', Buffer.from('plain'));
+  assert.equal(r.status, 200);
+  assert.equal(fs.readFileSync(path.join(s.root, 'p', 'q', 'r.txt'), 'utf8'), 'plain');
+});
+
+// --- resume, replay and the caps -----------------------------------------------
+
+test('a folder upload resumes: HEAD with folder= says how much arrived, the rest completes it', async () => {
+  const s = await start();
+  const folder = newId(), id = newId(), buf = crypto.randomBytes(300 * 1024), lm = 55;
+  await declare(s, folder, [split('r/big.bin')]);
+  const half = 120 * 1024;
+  await new Promise((resolve) => {
+    const req = http.request({ host: '127.0.0.1', port: s.port, method: 'PUT',
+      path: `/api/upload/r/big.bin${q(id, buf.length, lm, folder)}`,
+      headers: { 'user-agent': UA, 'content-length': buf.length } });
+    req.on('error', () => {});
+    req.write(buf.subarray(0, half), () => setTimeout(() => { req.destroy(); resolve(); }, 300));
+  });
+  let held = 0;
+  for (let i = 0; i < 40 && !held; i++) {
+    const h = await raw(s, 'HEAD', `/api/upload/r/big.bin${q(id, buf.length, lm, folder)}`);
+    if (h.status === 200 && Number(h.headers['x-upload-offset']) > 0) held = Number(h.headers['x-upload-offset']);
+    else await sleep(100);
+  }
+  assert.ok(held > 0 && held <= half);
+  const r = await raw(s, 'PUT', `/api/upload/r/big.bin${q(id, buf.length, lm, folder, `&offset=${held}`)}`, buf.subarray(held));
+  assert.equal(r.status, 200);
+  assert.ok(fs.readFileSync(path.join(s.root, 'r', 'big.bin')).equals(buf));
+  assert.deepEqual(names(s.root), ['r/big.bin']);
+});
+
+test('a replay of a finished upload id still gets its stored answer', async () => {
+  const s = await start();
+  const folder = newId(), id = newId(), buf = Buffer.from('finished');
+  await declare(s, folder, [['a.txt']]);
+  const first = await putFile(s, 'a.txt', buf, id, folder);
+  assert.equal(first.status, 200);
+  const h = await raw(s, 'HEAD', `/api/upload/a.txt${q(id, buf.length, 1000, folder)}`);
+  assert.equal(h.headers['x-upload-state'], 'saved');
+  const again = await raw(s, 'PUT', `/api/upload/a.txt${q(id, buf.length, 1000, folder, `&offset=${buf.length}`)}`, Buffer.alloc(0));
+  assert.equal(again.status, 200);
+  assert.deepEqual(again.json, first.json);
+});
+
+test('the cap holds through continuations: a finished file, another path or a new run are all refused', async () => {
+  const s = await start({ FOLDER_UPLOAD_MAX_FILES: '2' });
+  const folder = newId();
+  assert.equal((await declare(s, folder, [['a.txt'], ['b.txt']])).status, 200);
+  const ids = [newId(), newId()];
+  assert.equal((await putFile(s, 'a.txt', Buffer.from('a'), ids[0], folder)).status, 200);
+  assert.equal((await putFile(s, 'b.txt', Buffer.from('b'), ids[1], folder)).status, 200);
+  for (const rel of ['a.txt', 'b.txt', 'c.txt']) {
+    const r = await putFile(s, rel, Buffer.from('z'), newId(), folder, '&mode=replace');
+    assert.equal(r.status, 400, rel);
+  }
+  assert.equal((await declare(s, folder, [['a.txt']])).status, 400);
+  assert.equal((await declare(s, newId(), [['a.txt'], ['b.txt'], ['c.txt']])).status, 400);
+  assert.deepEqual(names(s.root), ['a.txt', 'b.txt']);
+  assert.equal(fs.readFileSync(path.join(s.root, 'a.txt'), 'utf8'), 'a');
+});
+
+test('a blocked file counts as sent: the same path is not accepted again', async () => {
+  const s = await start();
+  await scanner(s, await icap(BLOCK));
+  const folder = newId();
+  await declare(s, folder, [['bad.bin']]);
+  assert.equal((await putFile(s, 'bad.bin', Buffer.from('x'), newId(), folder)).status, 422);
+  const r = await putFile(s, 'bad.bin', Buffer.from('x'), newId(), folder);
+  assert.equal(r.status, 400);
+});

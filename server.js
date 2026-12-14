@@ -20,7 +20,8 @@ import { once } from 'node:events';
 import { PassThrough, Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { settingsDiff } from './settings-diff.js';
-import { parseUploadQuery, partName, sidecarName, isPartialName, nameTooLong, redactId, writeSidecar, scanPartials, sweepPartials, pickEvictable, outstandingBytes, enoughSpace } from './resume.js';
+import { parseUploadQuery, partName, sidecarName, isPartialName, nameTooLong, redactId, writeSidecar, scanPartials, sweepPartials, pickEvictable, outstandingBytes, enoughSpace, ID_RE } from './resume.js';
+import { parseFolderPath, checkSegments, folderCaps, createFolderRuns } from './folder.js';
 
 // Resolved, because safe() compares against this string: a relative
 // REPO_ROOT would never match an absolute resolved path, and every
@@ -53,6 +54,10 @@ const PARTIAL_MAX = Number(process.env.PARTIAL_UPLOADS_MAX) || 16;
 // PARTIAL_EVICT_IDLE_MS is a tests-only setting, so the tests need not wait 5 minutes.
 const PARTIAL_EVICT_IDLE_MS = Number(process.env.PARTIAL_EVICT_IDLE_MS) || 5 * 60e3;
 const PARTIAL_TTL_MS = (Number(process.env.PARTIAL_TTL_HOURS) || 24) * 3600e3;
+
+// Limits for folder uploads, and the files each folder upload has declared.
+const FOLDER_CAPS = folderCaps(process.env);
+const folderRuns = createFolderRuns({ maxFiles: FOLDER_CAPS.maxFiles });
 
 // --- path safety -----------------------------------------------------------
 // Everything the client sends is untrusted. Resolve it and confirm the result
@@ -653,9 +658,9 @@ async function withLock(id, fn) {
 
 // HEAD /api/upload/<path>?id=&size=&lastModified=: how many bytes are held.
 // Every kind of mismatch is the same empty 404, so it tells a guesser nothing.
-async function uploadHead(req, res, rel, q) {
+async function uploadHead(req, res, rel, q, checked = null) {
   const end = (code, headers = {}) => { res.writeHead(code, { 'cache-control': 'no-store', ...headers }); res.end(); };
-  const full = safe(rel);
+  const full = checked || safe(rel);
   pruneResults();
   const e = q.id && partials.get(q.id);
   const state = (v) => ({ 'x-upload-state': v });
@@ -1135,6 +1140,101 @@ function finalise(entry, req) {
   return p;
 }
 
+// A folder upload names its own sub-folders, so the folders already on disk
+// are checked too: a symlink that leads out of ROOT, or a file where a folder
+// should be, would otherwise let mkdir and rename land somewhere else. Only the
+// deepest folder that exists is resolved; the rest are created by the upload.
+async function insideRoot(dirSegments) {
+  try {
+    const root = await fsp.realpath(ROOT);
+    let cur = ROOT;
+    for (const s of dirSegments) {
+      const next = path.join(cur, s);
+      let st;
+      try { st = await fsp.lstat(next); }
+      catch (err) { if (err.code === 'ENOENT') break; return false; }
+      if (st.isSymbolicLink()) st = await fsp.stat(next);
+      if (!st.isDirectory()) return false;
+      cur = next;
+    }
+    const real = await fsp.realpath(cur);
+    return real === root || real.startsWith(root + path.sep);
+  } catch { return false; }
+}
+
+// PUT or HEAD /api/upload/<path>?folder=<run>&id=...: the path is read as it
+// came on the wire and refused when anything in it is odd, never tidied up
+// (new URL has already folded "..", so the raw request line is the source).
+// The file must belong to the declared run and may be uploaded once in it.
+async function folderUpload(req, res, url, rawPath, p) {
+  const isHead = req.method === 'HEAD';
+  const no = (error) => {
+    if (isHead) { res.writeHead(400); return res.end(); }
+    req.resume();
+    return refuse(req, res, 'upload', 400, error, { path: asked(p.slice('/api/upload'.length)) });
+  };
+  const q = parseUploadQuery(url.searchParams);
+  if (!q.ok) return no(q.error);
+  if (!rawPath.startsWith('/api/upload/')) return no('bad path');
+  const parsed = parseFolderPath(rawPath.slice('/api/upload'.length));
+  if (!parsed.ok) return no(parsed.error);
+  const { segments } = parsed;
+  const checked = checkSegments(segments, FOLDER_CAPS);
+  if (!checked.ok) return no(checked.error);
+  if (!(await insideRoot(segments.slice(0, -1)))) return no('bad path');
+  const full = path.join(ROOT, ...segments);
+  if (isHead) return await uploadHead(req, res, null, q, full);
+
+  const where = relPath(full);
+  pruneResults();
+  // An id the server already holds for this very path is a resume or a replay
+  // of a file the run let in earlier, so it is not asked again.
+  const held = partials.get(q.id)?.meta.path === where || results.get(q.id)?.path === where;
+  if (!held) {
+    const err = folderRuns.allow(q.folder, where, Date.now());
+    if (err) return no(err);
+  }
+  // On close, not finish: an answer lost on the way still leaves the file saved.
+  res.on('close', () => {
+    const d = results.get(q.id);
+    if (d && d.path === where && (d.status === 200 || d.status === 422)) folderRuns.finish(q.folder, where);
+  });
+  return await resumable(req, res, full, path.basename(full), q);
+}
+
+// Checks a list of files before any is sent, creating nothing. With a folder
+// id the files that can be sent are declared, so the upload route can tell
+// which paths belong to the run.
+async function folderCheck(req, res) {
+  const body = await readJson(req, 1024 * 1024);
+  const no = (error) => json(res, 400, { error });
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return no('bad files');
+  const { dir, files, mode, folder } = body;
+  const base = typeof dir === 'string' || dir == null ? safe(dir || '/') : null;
+  if (!base) return no('bad path');
+  if (!Array.isArray(files) || !files.every((f) => Array.isArray(f) && f.every((s) => typeof s === 'string'))) return no('bad files');
+  if (files.length > FOLDER_CAPS.maxFiles) return no('too many files in one folder upload');
+  if (mode != null && mode !== 'replace') return no('bad mode');
+  if (folder != null && !(typeof folder === 'string' && ID_RE.test(folder))) return no('bad folder');
+  const dirSegments = path.relative(ROOT, base).split(path.sep).filter(Boolean);
+  const out = [], declared = [];
+  for (const f of files) {
+    const segments = [...dirSegments, ...f];
+    const checked = checkSegments(segments, FOLDER_CAPS);
+    if (!checked.ok) { out.push({ status: 'refused', reason: checked.error }); continue; }
+    if (!(await insideRoot(segments.slice(0, -1)))) { out.push({ status: 'refused', reason: 'bad path' }); continue; }
+    const full = path.join(ROOT, ...segments);
+    const status = fs.existsSync(full) ? 'exists' : 'ok';
+    out.push({ status });
+    declared.push(relPath(full));
+  }
+  if (folder != null) {
+    const r = folderRuns.declare(folder, declared, Date.now());
+    if (!r.ok) return no(r.error);
+  }
+  return json(res, 200, { files: out, maxDepth: FOLDER_CAPS.maxDepth, maxFiles: FOLDER_CAPS.maxFiles });
+}
+
 async function upload(req, res, rel, q) {
   const mode = q.mode;
   let full = safe(rel);
@@ -1467,18 +1567,27 @@ const server = http.createServer(async (req, res) => {
   // A target that cannot be parsed or decoded is refused on every route. This
   // runs before the router's try, so an exception here would end the process.
   // It is not logged: it matches no route, so there is no action to record.
-  let url, p;
-  try {
-    url = new URL(req.url, 'http://x');
-    p = decodeURIComponent(url.pathname);
-  } catch {
-    return replyAndClose(req, res, 400, { error: 'bad path' });
+  // The one exception is a folder upload, which judges a bad escape itself.
+  let url;
+  try { url = new URL(req.url, 'http://x'); }
+  catch { return replyAndClose(req, res, 400, { error: 'bad path' }); }
+  // new URL has already folded ".." and backslashes, so a folder upload judges the
+  // path as it was sent.
+  const rawPath = req.url.split('?')[0];
+  const wantsFolder = (decoded) => (req.method === 'PUT' || req.method === 'HEAD') && url.searchParams.has('folder')
+    && (rawPath.startsWith('/api/upload/') || (decoded || '').startsWith('/api/upload/'));
+  let p;
+  try { p = decodeURIComponent(url.pathname); }
+  catch {
+    // A bad escape in a folder upload is a refusal like any other odd path.
+    if (!wantsFolder(null)) return replyAndClose(req, res, 400, { error: 'bad path' });
+    p = url.pathname;
   }
 
   try {
     if (req.method === 'GET' && p === '/api/config') {
       return json(res, 200, { title: TITLE, subtitle: SUBTITLE, root: path.basename(ROOT),
-                              activityLog: ACTIVITY_ON });
+                              activityLog: ACTIVITY_ON, folderUpload: { ...FOLDER_CAPS } });
     }
 
     if (req.method === 'GET' && p === '/api/activity') {
@@ -1525,6 +1634,8 @@ const server = http.createServer(async (req, res) => {
       const items = await list(url.searchParams.get('dir') || '/');
       return items ? json(res, 200, { items }) : json(res, 400, { error: 'bad path' });
     }
+
+    if (wantsFolder(p)) return await folderUpload(req, res, url, rawPath, p);
 
     if ((req.method === 'PUT' || req.method === 'HEAD') && p.startsWith('/api/upload/')) {
       const q = parseUploadQuery(url.searchParams);
@@ -1596,6 +1707,8 @@ const server = http.createServer(async (req, res) => {
       logActivity(req, 'mkdir', { path: relPath(path.join(base, clean)) });
       return json(res, 200, { ok: true });
     }
+
+    if (req.method === 'POST' && p === '/api/folder-check') return await folderCheck(req, res);
 
     if (req.method === 'GET') return await serveStatic(res, p);
     json(res, 405, { error: 'method not allowed' });
