@@ -385,7 +385,8 @@ test('an id held by a plain upload cannot carry an undeclared path into a run', 
   assert.equal(fs.readFileSync(path.join(s.root, 'y.txt'), 'utf8'), 'old');
 });
 
-test('a client that leaves during the scan still has its file counted as sent', async () => {
+// 0 ms: gone right after the last byte, before the scan starts; 300 ms: gone during the scan.
+for (const leaveAfter of [0, 300]) test(`a client that leaves ${leaveAfter} ms after the last byte still has its file counted as sent`, async () => {
   const s = await start();
   // A scanner that answers clean, but only after a while.
   const port = await new Promise((res) => {
@@ -410,7 +411,7 @@ test('a client that leaves during the scan still has its file counted as sent', 
       path: `/api/upload/a.txt${q(id, buf.length, 1000, folder)}`,
       headers: { 'user-agent': UA, 'content-length': buf.length } });
     req.on('error', () => {});
-    req.end(buf, () => setTimeout(() => { req.destroy(); resolve(); }, 300));
+    req.end(buf, () => setTimeout(() => { req.destroy(); resolve(); }, leaveAfter));
   });
   // The scan is still running; wait until the file has been saved.
   for (let i = 0; i < 60 && !fs.existsSync(path.join(s.root, 'a.txt')); i++) await sleep(100);

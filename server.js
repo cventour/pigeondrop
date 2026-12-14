@@ -1195,15 +1195,15 @@ async function folderUpload(req, res, url, rawPath, p) {
     const err = folderRuns.allow(q.folder, where, Date.now());
     if (err) return no(err);
   }
-  // On close, not finish: an answer lost on the way still leaves the file saved.
-  // If the scan is still running when the client goes, wait for it, so the path
-  // is marked once the result is stored.
-  res.on('close', async () => {
-    try { await finishing.get(q.id); } catch {}
+  // Marked when resumable returns, which is after the scan and rename have
+  // finished, so a client that left early (or an answer lost on the way) still
+  // has its saved file counted as sent.
+  try {
+    return await resumable(req, res, full, path.basename(full), q);
+  } finally {
     const d = results.get(q.id);
     if (d && d.path === where && (d.status === 200 || d.status === 422)) folderRuns.finish(q.folder, where);
-  });
-  return await resumable(req, res, full, path.basename(full), q);
+  }
 }
 
 // Checks a list of files before any is sent, creating nothing. With a folder
