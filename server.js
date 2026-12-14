@@ -23,6 +23,36 @@ import { settingsDiff } from './settings-diff.js';
 import { parseUploadQuery, partName, sidecarName, isPartialName, nameTooLong, redactId, writeSidecar, scanPartials, sweepPartials, pickEvictable, outstandingBytes, enoughSpace, ID_RE } from './resume.js';
 import { parseFolderPath, checkSegments, folderCaps, createFolderRuns } from './folder.js';
 
+// Before anything touches disk or network: no folder is created, nothing listens.
+if (process.argv.includes('--help') || process.argv.includes('-h')) {
+  process.stdout.write(`Pigeondrop: a small self-hosted file drop that serves one folder over HTTP.
+
+Usage:
+  pigeondrop
+  node server.js
+
+Settings are environment variables, all optional:
+  REPO_ROOT                 Folder to serve (default: ./files)
+  PORT                      Port to listen on (default: 3001)
+  HOST                      Address to bind (default: 127.0.0.1)
+  REPO_TITLE                Page title and heading (default: Pigeondrop)
+  REPO_SUBTITLE             Line under the heading (default: Drop files in. Take files out.)
+  SETTINGS_FILE             Where changes made on the Settings page are kept
+                            (default: settings.json; the README says where)
+  ACTIVITY_LOG              Set to off to stop the activity log (default: on)
+  PARTIAL_UPLOADS_MAX       Unfinished uploads held at once (default: 16)
+  PARTIAL_TTL_HOURS         Hours before an unfinished upload is removed (default: 24)
+  FOLDER_UPLOAD_MAX_DEPTH   Folder levels an uploaded folder may go (default: 16)
+  FOLDER_UPLOAD_MAX_FILES   Files one folder upload may hold (default: 5000)
+  TRUST_PROXY               Set to on behind one proxy you control (default: off)
+
+By default it listens on http://127.0.0.1:3001
+
+More: https://github.com/cventour/pigeondrop#readme
+`);
+  process.exit(0);
+}
+
 // Resolved, because safe() compares against this string: a relative
 // REPO_ROOT would never match an absolute resolved path, and every
 // request would fail the containment check.

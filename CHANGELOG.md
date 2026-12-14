@@ -5,6 +5,7 @@
 - New: **Upload a folder.** Drag a folder onto the page, or use the Upload folder button, and it arrives with its subfolders. You see what will be sent and what was left out before anything starts.
 - New: **The activity log has a summary line for each folder upload.** It shows how many files were uploaded, blocked, skipped or failed.
 - New: **The two folder limits can be set.** Use FOLDER_UPLOAD_MAX_DEPTH for how deep a folder may go and FOLDER_UPLOAD_MAX_FILES for how many files it may hold.
+- New: **`--help` lists the settings.** Run `node server.js --help` to see the main settings and their defaults without starting the server.
 
 ## v1.9.1 — 15 December 2026
 

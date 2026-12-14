@@ -104,6 +104,8 @@ node server.js
 
 Files land in `./files`, created on first run.
 
+`node server.js --help` lists the settings and exits.
+
 ## Serve a folder you already have
 
 Configuration is environment variables. Set them inline for one run:
@@ -301,6 +303,8 @@ node server.js
 ```
 
 Files land in `.\files`, created on first run.
+
+`node server.js --help` lists the settings and exits.
 
 ## Serve a folder you already have
 
