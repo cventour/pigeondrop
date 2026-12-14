@@ -40,6 +40,20 @@ test('parseFolderPath refuses padded, partial-shaped and over-long folder segmen
   assert.equal(parseFolderPath(`/${'a'.repeat(200)}/f`).ok, true);
 });
 
+test('parseFolderPath limits a folder segment by bytes as well as characters', () => {
+  bad(`/${'\u4e2d'.repeat(100)}/f`);          // 100 chars, 300 bytes
+  assert.equal(parseFolderPath(`/${'\u4e2d'.repeat(85)}/f`).ok, true);   // 255 bytes
+  bad(`/${'\u4e2d'.repeat(85)}a/f`);          // 256 bytes
+});
+
+test('an over-long file name is judged on its shape first', () => {
+  const long = 'n'.repeat(250);
+  bad(`/a/${long}.part`, 'bad filename');
+  bad(`/a/${long}.${HEX}`, 'bad filename');
+  bad(`/a/${long}%2541`, 'bad path');
+  bad(`/a/${long}`, 'file name too long');
+});
+
 test('parseFolderPath refuses bad file names with their own errors', () => {
   bad('/a/x.part', 'bad filename');
   bad('/a/x.part.json', 'bad filename');

@@ -1,5 +1,5 @@
 // Helpers for folder uploads: checking the relative path a client sends, the
-// limits from the environment, and the per-folder file count. Pure of server
+// limits from the environment, and the files each folder upload declared. Pure of server
 // state, like resume.js, so it can be tested alone.
 import { isPartialName, nameTooLong, ID_RE } from './resume.js';
 
@@ -8,13 +8,13 @@ const HEX_TAIL = /\.[0-9a-f]{32}$/i;
 
 // The same rules as the server's safeName, plus: the segment must already be
 // trimmed, because a name with edge spaces would be stored under a different
-// name than the one the client asked for.
+// name than the one the client asked for. Length is judged separately, since
+// a file name and a folder name are limited differently.
 function plainSegment(s) {
   if (typeof s !== 'string') return false;
   const n = s.trim();
   if (!n || n === '.' || n === '..') return false;
   if (s.includes('/') || s.includes('\\') || s.includes('\0')) return false;
-  if (s.length > SEG_MAX) return false;
   // Leftover %XX escapes are refused, never normalised:
   // a name that still holds an escape after decoding was encoded twice.
   if (/%[0-9a-f]{2}/i.test(s)) return false;
@@ -29,25 +29,23 @@ function checkNames(segments) {
   for (let i = 0; i < segments.length; i++) {
     const s = segments[i];
     if (i < last) {
-      if (!plainSegment(s) || isPartialName(s)) return 'bad path';
+      // A folder is limited by characters, like safeName, and by bytes, which
+      // is what the filesystem counts.
+      if (!plainSegment(s) || isPartialName(s) || s.length > SEG_MAX || Buffer.byteLength(s) > 255) return 'bad path';
       continue;
     }
-    // The file: judge its shape before its length, so an over-long name
-    // gets the more helpful message.
-    if (typeof s === 'string' && s.length > SEG_MAX && plainSegment(s.slice(0, SEG_MAX))
-        && !/[\/\\\0]/.test(s) && s.trim() === s
-        && !isPartialName(s) && !HEX_TAIL.test(s)) return 'file name too long';
     if (!plainSegment(s)) return 'bad path';
     if (isPartialName(s) || HEX_TAIL.test(s)) return 'bad filename';
-    if (nameTooLong(s)) return 'file name too long';
+    // Only a name that is otherwise valid is reported as too long.
+    if (s.length > SEG_MAX || nameTooLong(s)) return 'file name too long';
   }
   return null;
 }
 
 // `raw` is the path after /api/upload as it came on the wire: still
 // %-encoded, with its leading "/". Each segment is decoded on its own, so an
-// encoded dot or slash is judged after decoding, and a double-encoded one
-// stays a literal name.
+// encoded dot or slash is judged after decoding, and anything that still
+// holds a %XX escape afterwards (a double encoding) is refused.
 export function parseFolderPath(raw) {
   if (typeof raw !== 'string' || !raw.startsWith('/')) return { ok: false, error: 'bad path' };
   if (raw.includes('\\')) return { ok: false, error: 'bad path' };
