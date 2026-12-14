@@ -82,11 +82,11 @@ function panelSummary(result, fmtSize) {
 }
 
 // One line per left-out item, without the top folder's name, since the panel
-// already shows it: "/.git/ (1,903 files)".
+// already shows it, and without a leading slash: ".git/ (1,903 files)".
 function leftOutText(leftOut) {
   return leftOut.map((x) => {
     const cut = x.path.indexOf('/');
-    const shown = cut < 0 ? x.path : x.path.slice(cut);
+    const shown = cut < 0 ? x.path : x.path.slice(cut + 1);
     const hidden = x.reason === 'hidden or system file';
     if (x.count === undefined) return hidden ? shown : shown + ' (' + x.reason + ')';
     const n = folderPlural(x.count, 'file', 'files');

@@ -1564,8 +1564,8 @@ function recount(p) {
   p.result = r;
 }
 
-// A left-out folder row counts its files; an empty folder counts none.
-const leftOutCount = (rows) => rows.reduce((n, x) => n + (x.count !== undefined ? x.count : (x.path.endsWith('/') ? 0 : 1)), 0);
+// Counts items, as the panel does: a left-out folder or an empty folder is one row.
+const leftOutCount = (rows) => rows.length;
 
 // Every name below comes from the disk, so it is only ever set as text.
 function drawPanel() {
@@ -1755,7 +1755,7 @@ function startRun(p, d) {
     totalBytes: files.reduce((n, f) => n + f.size, 0),
     finished: new Set(), failed: new Set(), counts: { uploaded: 0, blocked: 0, skipped: 0 },
     saved: 0, doneBytes: 0, hiddenUp: 0, cur: new Map(), working: true, forgot: false,
-    leftOut: leftOutCount(p.result.leftOut) + refused, lastRefresh: 0, raf: 0, card: null,
+    leftOut: Math.min(leftOutCount(p.result.leftOut) + refused, folderCfg.maxFiles), lastRefresh: 0, raf: 0, card: null,
   };
   const c = run.card = document.createElement('div');
   c.className = 'q';

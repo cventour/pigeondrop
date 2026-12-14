@@ -319,8 +319,8 @@ test('text builders', () => {
     { path: 'top/a/.DS_Store', reason: 'hidden or system file' },
     { path: 'top/a/b.part', reason: 'name not allowed' },
     { path: 'top/e/', reason: 'empty folder' },
-  ])), ['/.git/ (1,903 files)', '/x/ (1 file, name not allowed)', '/a/.DS_Store',
-    '/a/b.part (name not allowed)', '/e/ (empty folder)']);
+  ])), ['.git/ (1,903 files)', 'x/ (1 file, name not allowed)', 'a/.DS_Store',
+    'a/b.part (name not allowed)', 'e/ (empty folder)']);
   assert.equal(fc.panelSummary({ counts: { files: 1214, folders: 12 }, totalBytes: 5, leftOut: [1, 2] }, size), '1,214 files in 12 folders · 5 B · 2 left out');
   assert.equal(fc.panelSummary({ counts: { files: 1, folders: 1 }, totalBytes: 5, leftOut: [] }, size), '1 file in 1 folder · 5 B');
   assert.equal(fc.summaryTitle('top', 87, 214), 'top/ · file 87 of 214');
@@ -349,5 +349,5 @@ test('segmentProblem agrees with the server for every name, as folder and as fil
 test('classifyEntries omits the count for an empty folder with a bad name', () => {
   const r = cls([f('top/ok'), { path: 'top/.cache', dir: true, empty: true }]);
   assert.deepEqual(r.leftOut, [{ path: 'top/.cache/', reason: 'hidden or system file' }]);
-  assert.deepEqual(js(fc.leftOutText(r.leftOut)), ['/.cache/']);
+  assert.deepEqual(js(fc.leftOutText(r.leftOut)), ['.cache/']);
 });
