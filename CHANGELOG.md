@@ -1,6 +1,6 @@
 # What's new
 
-## v1.9.1 — DRAFT, not approved
+## v1.9.1
 
 - Fixed: **A bad web address no longer stops Pigeondrop.** A request with a broken address now gets a plain "bad path" answer, and Pigeondrop keeps running for everyone else.
 
