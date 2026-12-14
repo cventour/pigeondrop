@@ -32,12 +32,18 @@ export function parseUploadQuery(sp) {
     }
   }
   const { id, offset, size, lastModified, mode } = out;
+  // The folder id only rides along when the client sent one, so plain
+  // uploads see exactly the result they always did.
+  const f = one('folder');
+  if (f.error) return { ok: false, error: f.error };
+  if (f.value !== null && !ID_RE.test(f.value)) return { ok: false, error: 'bad folder' };
   if (id === null) {
-    if (offset !== null || size !== null || lastModified !== null) return { ok: false, error: 'id required' };
+    if (offset !== null || size !== null || lastModified !== null || f.value !== null) return { ok: false, error: 'id required' };
   } else if (size === null || lastModified === null) {
     return { ok: false, error: 'size and lastModified required' };
   }
-  return { ok: true, id, offset, size, lastModified, mode };
+  return f.value === null ? { ok: true, id, offset, size, lastModified, mode }
+    : { ok: true, id, offset, size, lastModified, mode, folder: f.value };
 }
 
 export const partName = (name, id) => `${name}.${id}.part`;

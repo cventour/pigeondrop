@@ -10,5 +10,5 @@
   "license": "MIT",
   "keywords": ["file-manager", "upload", "self-hosted", "zero-dependency", "http"],
   "repository": { "type": "git", "url": "git+https://github.com/cventour/pigeondrop.git" },
-  "files": ["server.js", "resume.js", "settings-diff.js", "public", "icon.svg", "README.md", "LICENSE", "CHANGELOG.md"]
+  "files": ["server.js", "resume.js", "folder.js", "settings-diff.js", "public", "icon.svg", "README.md", "LICENSE", "CHANGELOG.md"]
 }
