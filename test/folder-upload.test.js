@@ -359,3 +359,64 @@ test('a blocked file counts as sent: the same path is not accepted again', async
   const r = await putFile(s, 'bad.bin', Buffer.from('x'), newId(), folder);
   assert.equal(r.status, 400);
 });
+
+// --- an id is a replay only when resumable says so ---------------------------------
+
+test('a finished id with a different size or lastModified is a new upload and needs the run to allow it', async () => {
+  const s = await start();
+  const folder = newId(), id = newId();
+  await declare(s, folder, [['x.txt']]);
+  assert.equal((await putFile(s, 'x.txt', Buffer.from('abc'), id, folder)).status, 200);
+  const sizeDiff = await putFile(s, 'x.txt', Buffer.from('abcde'), id, folder, '&mode=replace');
+  assert.equal(sizeDiff.status, 400);
+  const lmDiff = await putFile(s, 'x.txt', Buffer.from('abc'), id, folder, '&mode=replace', 2000);
+  assert.equal(lmDiff.status, 400);
+  assert.equal(fs.readFileSync(path.join(s.root, 'x.txt'), 'utf8'), 'abc');
+});
+
+test('an id held by a plain upload cannot carry an undeclared path into a run', async () => {
+  const s = await start();
+  const folder = newId(), id = newId();
+  await declare(s, folder, [['other.txt']]);
+  const plain = await raw(s, 'PUT', `/api/upload/y.txt${q(id, 3, 1000)}`, Buffer.from('old'));
+  assert.equal(plain.status, 200);
+  const r = await putFile(s, 'y.txt', Buffer.from('four'), id, folder, '&mode=replace');
+  assert.equal(r.status, 400);
+  assert.equal(fs.readFileSync(path.join(s.root, 'y.txt'), 'utf8'), 'old');
+});
+
+test('a client that leaves during the scan still has its file counted as sent', async () => {
+  const s = await start();
+  // A scanner that answers clean, but only after a while.
+  const port = await new Promise((res) => {
+    const server = net.createServer((sock) => {
+      sock.on('error', () => {});
+      let buf = Buffer.alloc(0);
+      sock.on('data', (c) => {
+        buf = Buffer.concat([buf, c]);
+        if (!buf.includes('\r\n0\r\n\r\n')) return;
+        buf = Buffer.alloc(0);
+        setTimeout(() => sock.write('ICAP/1.0 204 No Content\r\n\r\n'), 1000);
+      });
+    });
+    servers.push(server);
+    server.listen(0, '127.0.0.1', () => res(server.address().port));
+  });
+  await scanner(s, port);
+  const folder = newId(), id = newId(), buf = Buffer.from('slow scan');
+  await declare(s, folder, [['a.txt']]);
+  await new Promise((resolve) => {
+    const req = http.request({ host: '127.0.0.1', port: s.port, method: 'PUT',
+      path: `/api/upload/a.txt${q(id, buf.length, 1000, folder)}`,
+      headers: { 'user-agent': UA, 'content-length': buf.length } });
+    req.on('error', () => {});
+    req.end(buf, () => setTimeout(() => { req.destroy(); resolve(); }, 300));
+  });
+  // The scan is still running; wait until the file has been saved.
+  for (let i = 0; i < 60 && !fs.existsSync(path.join(s.root, 'a.txt')); i++) await sleep(100);
+  assert.ok(fs.existsSync(path.join(s.root, 'a.txt')));
+  await sleep(100);
+  const r = await putFile(s, 'a.txt', Buffer.from('again'), newId(), folder, '&mode=replace');
+  assert.equal(r.status, 400);
+  assert.equal(fs.readFileSync(path.join(s.root, 'a.txt'), 'utf8'), 'slow scan');
+});

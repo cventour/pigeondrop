@@ -1187,15 +1187,19 @@ async function folderUpload(req, res, url, rawPath, p) {
 
   const where = relPath(full);
   pruneResults();
-  // An id the server already holds for this very path is a resume or a replay
-  // of a file the run let in earlier, so it is not asked again.
-  const held = partials.get(q.id)?.meta.path === where || results.get(q.id)?.path === where;
-  if (!held) {
+  // An id the server already holds is a resume or a replay of a file the run
+  // let in earlier, so it is not asked again. Only when resumable would treat it
+  // so: same path, size and lastModified. Anything else starts a new upload.
+  const same = (m) => m && m.path === where && m.size === q.size && m.lastModified === q.lastModified;
+  if (!same(partials.get(q.id)?.meta) && !same(results.get(q.id))) {
     const err = folderRuns.allow(q.folder, where, Date.now());
     if (err) return no(err);
   }
   // On close, not finish: an answer lost on the way still leaves the file saved.
-  res.on('close', () => {
+  // If the scan is still running when the client goes, wait for it, so the path
+  // is marked once the result is stored.
+  res.on('close', async () => {
+    try { await finishing.get(q.id); } catch {}
     const d = results.get(q.id);
     if (d && d.path === where && (d.status === 200 || d.status === 422)) folderRuns.finish(q.folder, where);
   });
