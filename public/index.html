@@ -1128,7 +1128,10 @@ function upload(file, card, mode, opts) {
     note.textContent = st.resumes ? resumedText(st.resumes) + ' · ' + fmtSize(done) + ' of ' + fmtSize(size) : (st.why || '');
   };
   // What happened, for a caller that wants to know (folder uploads do).
-  const end = (outcome) => { stopTimers(); const f = st.finish; st.finish = null; if (f) f(outcome || { kind: 'failed' }); };
+  const end = (outcome) => {
+    // Continue is the way back for a folder file; a card Retry would race it.
+    if (opts) card.querySelectorAll('.q-retry').forEach((b) => b.remove());
+    stopTimers(); const f = st.finish; st.finish = null; if (f) f(outcome || { kind: 'failed' }); };
 
   const succeed = (j) => {
     stopTimers(); clearAlerts();
@@ -1137,7 +1140,7 @@ function upload(file, card, mode, opts) {
     pct.textContent = fmtSize(size) + (j.scan === 'clean' ? ' · clean' : '');
     note.textContent = st.resumes ? resumedText(st.resumes) + (j.scan === 'clean' ? ' · whole file scanned once it was complete' : '') : '';
     setTimeout(() => card.remove(), st.resumes ? 8000 : 2500);
-    if (j.scan === 'skipped') say(`${file.name} was kept but not scanned: ${j.note}`, true);
+    if (j.scan === 'skipped') say(`${opts ? opts.segments.join('/') : file.name} was kept but not scanned: ${j.note}`, true);
     end({ kind: 'uploaded', status: 200, scan: j.scan });
   };
 
@@ -1381,6 +1384,10 @@ function upload(file, card, mode, opts) {
         card.append(b);
         end({ kind: 'failed', status: 507, reason: j.error });
       } else {
+        // The run already settles these two; a red card would only be noise.
+        if (opts && xhr.status === 400 && (j.error === 'already uploaded in this folder upload' || j.error === 'unknown folder upload')) {
+          end({ kind: 'failed', status: 400, reason: j.error }); return;
+        }
         let m = j.error || 'failed';
         if (xhr.status === 409 && j.error === 'exists') {
           if (opts) { end({ kind: 'skipped', status: 409 }); return; }   // already there: no card
@@ -1740,7 +1747,7 @@ function startRun(p, d) {
     const s = d.files[i] && d.files[i].status;
     if (s !== 'ok' && s !== 'exists') { refused++; return; }
     const segs = e.path.split('/');
-    files.push({ path: e.path, segs, file: e.file, size: e.size, exists: s === 'exists', hidden: segs.some(isHiddenOrSystem) });
+    files.push({ path: e.path, segs, file: e.file, size: e.size, exists: s === 'exists', hidden: segs.slice(1).some(isHiddenOrSystem) });
   });
   if (!files.length) { say('The server did not accept any of these files.', true); return; }
   const run = activeRun = {
