@@ -433,6 +433,8 @@ All optional, all environment variables, identical on every platform.
 | `ACTIVITY_LOG_MAX_BYTES` | `10485760` (10 MB) | Size at which the activity log is rotated |
 | `PARTIAL_UPLOADS_MAX` | `16` | How many unfinished [resumable uploads](#design-notes) the server holds at once. A new one is refused with 429 until another finishes or expires. |
 | `PARTIAL_TTL_HOURS` | `24` | Hours of inactivity after which an unfinished upload is removed |
+| `FOLDER_UPLOAD_MAX_DEPTH` | `16` | How many folder levels an [uploaded folder](#upload-a-folder) may go below the served folder. Deeper files are left out. |
+| `FOLDER_UPLOAD_MAX_FILES` | `5000` | How many files one folder upload may hold. Whole numbers above zero only; anything else means the default. |
 | `TRUST_PROXY` | `off` | `on` logs the last `X-Forwarded-For` address, the one your proxy added, as the client. It trusts a single proxy that you control; turn it on only behind one. |
 
 Branding is configuration rather than code, so one copy serves any deployment.
@@ -481,13 +483,64 @@ speak TLS (or the other way round).
 Only uploads are scanned. Files already in the folder, or put there by other
 means, are not.
 
+## Upload a folder
+
+Drag a folder onto the drop zone, or click **Upload folder** in the toolbar,
+between **New folder** and **Upload files**. It lands, with its subfolders,
+under the folder you are in. Dropping `agent-2.4.1` while in `/builds` gives
+`/builds/agent-2.4.1/...`. If that folder already exists, the files are added
+to it. One folder at a time: a folder dropped together with files, or two
+folders, is refused. Dropping plain files works as before.
+
+Nothing is sent yet. A panel under the toolbar shows how many files and
+folders there are, the total size, where they will go, and what was left out.
+
+**Left out by default.** Hidden and system files: anything whose name starts
+with a dot (`.git`, `.env`, `.DS_Store`, `.gitignore`), plus `Thumbs.db`,
+`desktop.ini`, `ehthumbs.db`, `__MACOSX`, `$RECYCLE.BIN` and
+`System Volume Information`. They are rarely what you meant to share, and a
+`.env` or `.git` can hold secrets. Untick **Leave out hidden and system
+files** to include them. Hidden files sent this way are stored, but the file
+list never shows names that start with a dot, so they do not appear there. The
+summary says so.
+
+**Always left out,** with the reason shown: names the server refuses (ending
+in `.part` or `.part.json`, too long, or with characters that are not
+allowed), files deeper than the depth limit, and empty folders. Empty folders
+are not created.
+
+**Skip or replace.** By default a file that already exists is skipped and
+counted, never overwritten silently. Tick **Replace files that are already
+there** to replace it.
+
+Each file goes through the normal upload. It is scanned by the ICAP server
+first, when scanning is on, and resumed after a dropped connection. A file the
+scanner blocks gets its own red card with the scanner's reason. If its
+folders were new, they stay behind, empty or holding the other files.
+
+One summary card follows the whole folder: file N of M, bytes, and how many
+were scanned or uploaded, blocked, skipped or failed. If some files could not
+finish, it offers to continue with only those. Files already sent are not sent
+again.
+
+Two limits, set with [environment variables](#configuration):
+`FOLDER_UPLOAD_MAX_DEPTH`, 16 folder levels below the served folder, and
+`FOLDER_UPLOAD_MAX_FILES`, 5000 files in one folder upload. They show in
+`/api/config` as `folderUpload`.
+
+**For scripts.** A plain `PUT /api/upload/<path>`, with or without `id`,
+`offset` or `mode`, is unchanged and still creates missing parent folders as
+before. The `folder=<id>` parameter is what the page uses for folder uploads.
+It needs a list declared first through `POST /api/folder-check`, and is not
+meant for scripts.
+
 ## Activity log
 
 Pigeondrop appends one line to `activity.log` for each upload, download, delete,
 rename, new folder and settings change, for each upload the scanner blocked
 or could not scan, and for each request that was refused (a name already taken,
 a bad path). A download is logged when it ends, as completed or aborted with
-the bytes sent. An upload that replaced a file says so. An upload that was resumed after a dropped connection carries `resumed: N` when it was resumed N times, and the page shows it as "resumed N×". Each line has the time, the client IP, the browser's user
+the bytes sent. An upload that replaced a file says so. An upload that was resumed after a dropped connection carries `resumed: N` when it was resumed N times, and the page shows it as "resumed N×". A whole [folder upload](#upload-a-folder) also gets one line of its own, `upload_folder`, shown as "folder upload" and listed under the Uploads filter. Its path is the destination folder, and it counts the files, how many were uploaded, blocked, skipped and failed, the bytes, and what was left out. Each line has the time, the client IP, the browser's user
 agent and the path inside the served folder. Open it from the Activity button,
 filter it, and export it as CSV.
 
