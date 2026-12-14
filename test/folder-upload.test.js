@@ -610,3 +610,28 @@ test('64 fresh declarations do not cancel a run that is still uploading', async 
   assert.deepEqual(await over.json(), { error: 'too many folder uploads in progress' });
   assert.equal((await putFile(s, 'd/a.txt', Buffer.from('hi'), newId(), first)).status, 200);
 });
+
+test('folder-check with a run id reports ok, exists and refused under one top folder, and a refused path is not let in', async () => {
+  const s = await start();
+  fs.mkdirSync(path.join(s.root, 'a'));
+  fs.writeFileSync(path.join(s.root, 'a', 'old.txt'), 'x');
+  const folder = newId();
+  const r = await declare(s, folder, [['a', 'old.txt'], ['a', 'new', 'n.txt'], ['a', 'x.part'], ['a', '..', 'x']]);
+  assert.equal(r.status, 200);
+  assert.deepEqual((await r.json()).files, [{ status: 'exists' }, { status: 'ok' },
+    { status: 'refused', reason: 'bad filename' }, { status: 'refused', reason: 'bad path' }]);
+  assert.equal((await putFile(s, 'a/x.part', Buffer.from('z'), newId(), folder)).status, 400);
+  assert.equal((await putFile(s, 'a/new/n.txt', Buffer.from('z'), newId(), folder)).status, 200);
+});
+
+test('a declaration where nothing can be sent registers no run', async () => {
+  const s = await start();
+  const folder = newId();
+  const r = await declare(s, folder, [['t', 'x.part'], ['t', '..', 'y']]);
+  assert.equal(r.status, 200);
+  assert.deepEqual((await r.json()).files.map((f) => f.status), ['refused', 'refused']);
+  const p = await putFile(s, 't/ok.txt', Buffer.from('z'), newId(), folder);
+  assert.equal(p.status, 400);
+  assert.equal(p.json.error, 'unknown folder upload');
+  assert.equal((await declare(s, folder, [['t', 'ok.txt']])).status, 200);   // the id was never taken
+});

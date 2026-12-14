@@ -207,6 +207,31 @@ test('a full table refuses a new run unless one has been idle longer than idleMs
   assert.equal(r.allow('r0', '/d/a.txt', 103), null);
 });
 
+test('a run with a PUT in flight is not evicted however long it has been idle, and is touched when it ends', () => {
+  const r = run({ idleMs: 100 });
+  for (let i = 0; i < 64; i++) r.declare(`r${i}`, P, i);
+  r.begin('r0', 1);
+  r.begin('r0', 2);   // two PUTs at once
+  r.begin('nope', 2); // unknown runs are ignored
+  r.end('nope', 2);
+  assert.deepEqual(r.declare('new', P, 1000), { ok: true });   // r1 went, not r0
+  assert.equal(r.allow('r1', '/d/a.txt', 1000), 'unknown folder upload');
+  r.end('r0', 1001);
+  assert.equal(r.declare('n2', P, 1002).ok, true);   // r2 goes; r0 is still in flight (one left)
+  r.end('r0', 1003);
+  for (let i = 3; i < 64; i++) r.declare(`x${i}`, P, 1004);   // fill up again, evicting idle old runs
+  assert.equal(r.allow('r0', '/d/a.txt', 1004), null);   // touched at 1003, so not idle yet
+});
+
+test('a full table of runs all in flight refuses a new one', () => {
+  const r = run({ idleMs: 10 });
+  for (let i = 0; i < 64; i++) { r.declare(`r${i}`, P, 0); r.begin(`r${i}`, 0); }
+  assert.deepEqual(r.declare('new', P, 1000), { ok: false, error: 'too many folder uploads in progress' });
+  r.end('r5', 1000);
+  assert.equal(r.declare('new', P, 1005).ok, false);   // r5 was touched at 1000: not idle for more than 10 yet
+  assert.equal(r.declare('new', P, 1011).ok, true);
+});
+
 test('runs untouched for longer than the ttl are gone', () => {
   const r = run({ ttlMs: 1000 });
   r.declare('r1', P, 0);

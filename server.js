@@ -1226,12 +1226,16 @@ async function folderUpload(req, res, url, rawPath, p) {
     const err = folderRuns.allow(q.folder, where, Date.now());
     if (err) return no(err);
   }
+  // In flight from here to the end, resumes and replays included, so the run
+  // cannot be evicted under a long upload.
+  folderRuns.begin(q.folder, Date.now());
   // Marked when resumable returns, which is after the scan and rename have
   // finished, so a client that left early (or an answer lost on the way) still
   // has its saved file counted as sent.
   try {
     return await resumable(req, res, full, path.basename(full), q);
   } finally {
+    folderRuns.end(q.folder, Date.now());
     // Only a saved file (200) adds its size to the run's bytes; a blocked one
     // (422) is finished but holds nothing.
     const d = results.get(q.id);
@@ -1273,7 +1277,8 @@ async function folderCheck(req, res) {
     out.push({ status });
     declared.push(relPath(full));
   }
-  if (folder != null) {
+  // Nothing declarable means no run: it would only hold one of the slots.
+  if (folder != null && declared.length) {
     const r = folderRuns.declare(folder, declared, Date.now(), dest);
     if (!r.ok) return r.error === BUSY ? json(res, 429, { error: r.error }) : no(r.error);
   }

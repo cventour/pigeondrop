@@ -79,7 +79,7 @@ export const folderCaps = (env) => ({
 // so a run that is still uploading is never cancelled by newcomers.
 const isCount = (n) => Number.isSafeInteger(n) && n >= 0;
 export function createFolderRuns({ maxFiles, maxRuns = 64, ttlMs = 24 * 3600e3, idleMs = 300e3 }) {
-  // runId -> { dest, prefix, paths: Set, finished: Map(path -> bytes saved), over, touched }.
+  // runId -> { dest, prefix, paths: Set, finished: Map(path -> bytes saved), over, touched, inflight }.
   // Paths are held below the destination, which keeps them short.
   const runs = new Map();
   const expire = (now) => {
@@ -97,7 +97,7 @@ export function createFolderRuns({ maxFiles, maxRuns = 64, ttlMs = 24 * 3600e3, 
       if (runs.size >= maxRuns) {
         let oldest = null;
         for (const [k, r] of runs) {
-          if (now - r.touched > idleMs && (oldest === null || r.touched < runs.get(oldest).touched)) oldest = k;
+          if (!r.inflight && now - r.touched > idleMs && (oldest === null || r.touched < runs.get(oldest).touched)) oldest = k;
         }
         if (oldest === null) return { ok: false, error: 'too many folder uploads in progress' };
         runs.delete(oldest);
@@ -110,8 +110,19 @@ export function createFolderRuns({ maxFiles, maxRuns = 64, ttlMs = 24 * 3600e3, 
         if (h === null) return { ok: false, error: 'bad files' };
         held.push(h);
       }
-      runs.set(runId, { dest, prefix, paths: new Set(held), finished: new Map(), over: false, touched: now });
+      runs.set(runId, { dest, prefix, paths: new Set(held), finished: new Map(), over: false, touched: now, inflight: 0 });
       return { ok: true };
+    },
+    // A PUT for the run has started or ended. A run with one in flight is never
+    // evicted (a big file on a slow link can take longer than idleMs), and each
+    // start and end counts as a touch. Unknown runs are ignored.
+    begin(runId, now) {
+      const r = runs.get(runId);
+      if (r) { r.inflight++; r.touched = now; }
+    },
+    end(runId, now) {
+      const r = runs.get(runId);
+      if (r) { r.inflight = Math.max(0, r.inflight - 1); r.touched = now; }
     },
     allow(runId, path, now) {
       expire(now);
