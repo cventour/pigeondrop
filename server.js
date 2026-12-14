@@ -88,6 +88,7 @@ const PARTIAL_TTL_MS = (Number(process.env.PARTIAL_TTL_HOURS) || 24) * 3600e3;
 // Limits for folder uploads, and the files each folder upload has declared.
 const FOLDER_CAPS = folderCaps(process.env);
 const folderRuns = createFolderRuns({ maxFiles: FOLDER_CAPS.maxFiles });
+const BUSY = 'too many folder uploads in progress';   // folder.js answers with the same words
 
 // --- path safety -----------------------------------------------------------
 // Everything the client sends is untrusted. Resolve it and confirm the result
@@ -1231,8 +1232,10 @@ async function folderUpload(req, res, url, rawPath, p) {
   try {
     return await resumable(req, res, full, path.basename(full), q);
   } finally {
+    // Only a saved file (200) adds its size to the run's bytes; a blocked one
+    // (422) is finished but holds nothing.
     const d = results.get(q.id);
-    if (d && d.path === where && (d.status === 200 || d.status === 422)) folderRuns.finish(q.folder, where);
+    if (d && d.path === where && (d.status === 200 || d.status === 422)) folderRuns.finish(q.folder, where, d.status === 200 ? d.size : 0);
   }
 }
 
@@ -1252,6 +1255,14 @@ async function folderCheck(req, res) {
   if (folder != null && !(typeof folder === 'string' && ID_RE.test(folder))) return no('bad folder');
   const dirSegments = path.relative(ROOT, base).split(path.sep).filter(Boolean);
   const out = [], declared = [];
+  // A run is one folder: every file starts with the same first segment, which
+  // together with dir is the destination its summary has to name.
+  let dest = null;
+  if (folder != null) {
+    const top = files[0]?.[0];
+    if (!top || !files.every((f) => f[0] === top)) return no('bad files');
+    dest = relPath(path.join(base, top));
+  }
   for (const f of files) {
     const segments = [...dirSegments, ...f];
     const checked = checkSegments(segments, FOLDER_CAPS);
@@ -1263,8 +1274,8 @@ async function folderCheck(req, res) {
     declared.push(relPath(full));
   }
   if (folder != null) {
-    const r = folderRuns.declare(folder, declared, Date.now());
-    if (!r.ok) return no(r.error);
+    const r = folderRuns.declare(folder, declared, Date.now(), dest);
+    if (!r.ok) return r.error === BUSY ? json(res, 429, { error: r.error }) : no(r.error);
   }
   return json(res, 200, { files: out, maxDepth: FOLDER_CAPS.maxDepth, maxFiles: FOLDER_CAPS.maxFiles });
 }
@@ -1281,9 +1292,13 @@ async function folderDone(req, res) {
   const clean = safeName(name);
   if (!base || !clean || isPartialName(clean)) return no();
   const counts = {};
-  for (const k of ['files', 'uploaded', 'blocked', 'skipped', 'failed', 'bytes', 'leftOut']) counts[k] = body[k];
-  if (!folderRuns.close(folder, counts, FOLDER_CAPS.maxFiles).ok) return no();
-  logActivity(req, 'upload_folder', { path: relPath(path.join(base, clean)), ...counts });
+  for (const k of ['files', 'uploaded', 'blocked', 'skipped', 'failed', 'leftOut']) counts[k] = body[k];
+  // The run knows its destination and how many bytes it saved; whatever the
+  // body says about either is not used.
+  const dest = relPath(path.join(base, clean));
+  const closed = folderRuns.close(folder, counts, FOLDER_CAPS.maxFiles, dest);
+  if (!closed.ok) return no();
+  logActivity(req, 'upload_folder', { path: dest, ...counts, bytes: closed.bytes });
   return json(res, 200, { ok: true });
 }
 

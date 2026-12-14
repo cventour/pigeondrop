@@ -133,8 +133,8 @@ test('allow judges the run, the path and whether it is done', () => {
 
 test('close checks the counts, then ends the run', () => {
   const ok = { files: 2, uploaded: 1, blocked: 1, skipped: 0, failed: 0, bytes: 10, leftOut: 0 };
-  for (const patch of [{ files: -1 }, { uploaded: 1.5 }, { bytes: '10' }, { leftOut: undefined }, { failed: 4 },
-    { files: 4 }, { uploaded: 2, blocked: 1 }, { skipped: 2, uploaded: 1 }, { bytes: 2 ** 60 }]) {
+  for (const patch of [{ files: -1 }, { uploaded: 1.5 }, { leftOut: undefined }, { failed: 4 },
+    { files: 4 }, { uploaded: 2, blocked: 1 }, { skipped: 2, uploaded: 1 }]) {
     const r = run();
     r.declare('r1', P, 0);
     assert.deepEqual(r.close('r1', { ...ok, ...patch }, 3), { ok: false, error: 'bad folder summary' }, JSON.stringify(patch));
@@ -142,13 +142,13 @@ test('close checks the counts, then ends the run', () => {
   const r = run();
   assert.deepEqual(r.close('r1', ok, 3), { ok: false, error: 'bad folder summary' });
   r.declare('r1', P, 0);
-  assert.deepEqual(r.close('r1', ok, 3), { ok: true, declared: 2 });
+  assert.deepEqual(r.close('r1', ok, 3), { ok: true, declared: 2, bytes: 0 });
   assert.equal(r.allow('r1', '/d/b.txt', 1), 'folder upload is over');
   assert.deepEqual(r.close('r1', ok, 3), { ok: false, error: 'bad folder summary' });
 });
 
-test('runs keep at most 64 and evict the oldest touched', () => {
-  const r = run();
+test('runs keep at most 64 and evict the oldest idle one', () => {
+  const r = run({ idleMs: 50 });
   const id = (n) => `r${n}`;
   for (let i = 0; i < 64; i++) r.declare(id(i), P, i);
   assert.equal(r.size(), 64);
@@ -157,6 +157,54 @@ test('runs keep at most 64 and evict the oldest touched', () => {
   assert.equal(r.size(), 64);
   assert.equal(r.allow(id(1), '/d/a.txt', 102), 'unknown folder upload');
   assert.equal(r.allow(id(0), '/d/a.txt', 102), null);
+});
+
+test('close ignores the client bytes and answers the saved bytes the server counted', () => {
+  const r = run();
+  r.declare('r1', P, 0);
+  r.finish('r1', '/d/a.txt', 7);
+  r.finish('r1', '/d/a.txt', 7);   // a replay does not count twice
+  r.finish('r1', '/d/zzz.txt', 99);
+  const counts = { files: 2, uploaded: 1, blocked: 0, skipped: 0, failed: 0, bytes: 5000, leftOut: 0 };
+  assert.deepEqual(r.close('r1', counts, 3), { ok: true, declared: 2, bytes: 7 });
+});
+
+test('close checks the destination, the totals against the declared count and leftOut against the cap', () => {
+  const ok = { files: 2, uploaded: 1, blocked: 1, skipped: 0, failed: 0, leftOut: 3 };
+  const tries = [[ok, '/other'], [{ ...ok, files: 1 }, '/d'], [{ ...ok, files: 3 }, '/d'], [{ ...ok, failed: 1 }, '/d'],
+    [{ ...ok, leftOut: 4 }, '/d'], [{ ...ok, leftOut: 2 ** 60 }, '/d']];
+  for (const [counts, dest] of tries) {
+    const r = run();
+    r.declare('r1', P, 0, '/d');
+    assert.deepEqual(r.close('r1', counts, 3, dest), { ok: false, error: 'bad folder summary' }, JSON.stringify([counts, dest]));
+  }
+  const r = run();
+  r.declare('r1', P, 0, '/d');
+  assert.deepEqual(r.close('r1', ok, 3, '/d'), { ok: true, declared: 2, bytes: 0 });
+});
+
+test('a run declared with a destination judges paths by the part below it', () => {
+  const r = run();
+  r.declare('r1', P, 0, '/d');
+  assert.equal(r.allow('r1', '/d/a.txt', 1), null);
+  assert.equal(r.allow('r1', '/d/zzz.txt', 1), 'not part of this folder upload');
+  assert.equal(r.allow('r1', '/e/a.txt', 1), 'not part of this folder upload');
+  r.finish('r1', '/d/a.txt', 1);
+  assert.equal(r.allow('r1', '/d/a.txt', 2), 'already uploaded in this folder upload');
+});
+
+test('a full table refuses a new run unless one has been idle longer than idleMs', () => {
+  const r = run({ idleMs: 100 });
+  for (let i = 0; i < 64; i++) r.declare(`r${i}`, P, i);
+  assert.deepEqual(r.declare('new', P, 100), { ok: false, error: 'too many folder uploads in progress' });
+  assert.equal(r.size(), 64);
+  assert.equal(r.allow('r0', '/d/a.txt', 100), null);   // r0 is now fresh
+  assert.equal(r.declare('new', P, 101).ok, false);   // r1 idle for exactly 100: not "more than"
+  assert.deepEqual(r.declare('new', P, 103), { ok: true });   // r1 is, and goes; r2 stays
+  assert.equal(r.size(), 64);
+  assert.equal(r.allow('r1', '/d/a.txt', 103), 'unknown folder upload');
+  assert.equal(r.allow('r2', '/d/a.txt', 103), null);
+  assert.equal(r.allow('r0', '/d/a.txt', 103), null);
 });
 
 test('runs untouched for longer than the ttl are gone', () => {

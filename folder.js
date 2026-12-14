@@ -74,25 +74,43 @@ export const folderCaps = (env) => ({
 });
 
 // The files a folder upload declared up front, so the server can tell which
-// paths belong to it. Bounded itself: idle runs expire and the oldest-touched
-// is dropped when too many are held.
+// paths belong to it. Bounded itself: idle runs expire, and when too many are
+// held a new one may only take the place of a run nobody has touched for idleMs,
+// so a run that is still uploading is never cancelled by newcomers.
 const isCount = (n) => Number.isSafeInteger(n) && n >= 0;
-export function createFolderRuns({ maxFiles, maxRuns = 64, ttlMs = 24 * 3600e3 }) {
-  const runs = new Map();   // runId -> { paths: Set, finished: Set, over, touched }
+export function createFolderRuns({ maxFiles, maxRuns = 64, ttlMs = 24 * 3600e3, idleMs = 300e3 }) {
+  // runId -> { dest, prefix, paths: Set, finished: Map(path -> bytes saved), over, touched }.
+  // Paths are held below the destination, which keeps them short.
+  const runs = new Map();
   const expire = (now) => {
     for (const [k, r] of runs) if (now - r.touched > ttlMs) runs.delete(k);
   };
+  // A file directly in the destination's place (a one-file "folder") is the destination itself.
+  const below = (r, path) => (path === r.dest ? '' : path.startsWith(r.prefix) ? path.slice(r.prefix.length) : null);
   return {
-    declare(runId, paths, now) {
+    // `dest` is the folder the run was declared for (the summary must name the
+    // same one); without it paths are kept whole and no destination is checked.
+    declare(runId, paths, now, dest) {
       expire(now);
       if (runs.has(runId)) return { ok: false, error: 'folder upload already declared' };
       if (!Array.isArray(paths) || paths.length > maxFiles) return { ok: false, error: 'too many files in one folder upload' };
-      while (runs.size >= maxRuns) {
+      if (runs.size >= maxRuns) {
         let oldest = null;
-        for (const [k, r] of runs) if (oldest === null || r.touched < runs.get(oldest).touched) oldest = k;
+        for (const [k, r] of runs) {
+          if (now - r.touched > idleMs && (oldest === null || r.touched < runs.get(oldest).touched)) oldest = k;
+        }
+        if (oldest === null) return { ok: false, error: 'too many folder uploads in progress' };
         runs.delete(oldest);
       }
-      runs.set(runId, { paths: new Set(paths), finished: new Set(), over: false, touched: now });
+      const prefix = dest ? dest + '/' : '';
+      const held = [];
+      const probe = { dest, prefix };
+      for (const p of paths) {
+        const h = below(probe, p);
+        if (h === null) return { ok: false, error: 'bad files' };
+        held.push(h);
+      }
+      runs.set(runId, { dest, prefix, paths: new Set(held), finished: new Map(), over: false, touched: now });
       return { ok: true };
     },
     allow(runId, path, now) {
@@ -100,28 +118,36 @@ export function createFolderRuns({ maxFiles, maxRuns = 64, ttlMs = 24 * 3600e3 }
       const r = runs.get(runId);
       if (!r) return 'unknown folder upload';
       if (r.over) return 'folder upload is over';
-      if (!r.paths.has(path)) return 'not part of this folder upload';
-      if (r.finished.has(path)) return 'already uploaded in this folder upload';
+      const p = below(r, path);
+      if (p === null || !r.paths.has(p)) return 'not part of this folder upload';
+      if (r.finished.has(p)) return 'already uploaded in this folder upload';
       r.touched = now;
       return null;
     },
-    finish(runId, path) {
+    // `bytes` is the size of the file as saved, or 0 when it was not saved
+    // (blocked). The summary's byte figure is the sum, so a client cannot claim more.
+    finish(runId, path, bytes = 0) {
       const r = runs.get(runId);
-      if (r && r.paths.has(path)) r.finished.add(path);
+      const p = r && below(r, path);
+      if (p !== null && p !== undefined && r.paths.has(p)) r.finished.set(p, bytes);
     },
-    close(runId, counts, maxFilesCap) {
+    close(runId, counts, maxFilesCap, dest) {
       const r = runs.get(runId);
       const bad = { ok: false, error: 'bad folder summary' };
       if (!r || r.over || !counts || typeof counts !== 'object') return bad;
-      for (const k of ['files', 'uploaded', 'blocked', 'skipped', 'failed', 'bytes', 'leftOut']) {
+      if (dest !== undefined && dest !== r.dest) return bad;
+      for (const k of ['files', 'uploaded', 'blocked', 'skipped', 'failed', 'leftOut']) {
         if (!isCount(counts[k])) return bad;
       }
-      for (const k of ['files', 'uploaded', 'blocked', 'skipped', 'failed']) {
+      for (const k of ['files', 'uploaded', 'blocked', 'skipped', 'failed', 'leftOut']) {
         if (counts[k] > maxFilesCap) return bad;
       }
-      if (counts.uploaded + counts.blocked + counts.skipped > r.paths.size) return bad;
+      if (counts.files !== r.paths.size) return bad;
+      if (counts.uploaded + counts.blocked + counts.skipped + counts.failed > r.paths.size) return bad;
       r.over = true;
-      return { ok: true, declared: r.paths.size };
+      let bytes = 0;
+      for (const b of r.finished.values()) bytes += b;
+      return { ok: true, declared: r.paths.size, bytes };
     },
     size: () => runs.size,
   };

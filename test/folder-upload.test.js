@@ -123,7 +123,8 @@ test('folder-check reports ok, exists and refused in one call and creates nothin
   const s = await start();
   fs.mkdirSync(path.join(s.root, 'a'));
   fs.writeFileSync(path.join(s.root, 'a', 'old.txt'), 'x');
-  const r = await declare(s, newId(), [['a', 'old.txt'], ['new', 'deep', 'n.txt'], ['a', 'x.part'], ['..', 'x']]);
+  // No run id: a run is one folder, and this call mixes tops on purpose.
+  const r = await s.call('/api/folder-check', { method: 'POST', body: JSON.stringify({ dir: '/', files: [['a', 'old.txt'], ['new', 'deep', 'n.txt'], ['a', 'x.part'], ['..', 'x']] }) });
   assert.equal(r.status, 200);
   const j = await r.json();
   assert.deepEqual(j.files, [{ status: 'exists' }, { status: 'ok' },
@@ -249,23 +250,25 @@ test('a folder that is a symlink out of the root, or a file, is refused and noth
   dirs.push(outside);
   const folder = newId();
   // Declared while the paths were still free, then swapped for the real thing.
-  await declare(s, folder, [split('link/x.txt'), split('f/x.txt'), split('ok/y.txt')]);
-  fs.symlinkSync(outside, path.join(s.root, 'link'));
-  fs.writeFileSync(path.join(s.root, 'f'), 'a file');
-  for (const rel of ['link/x.txt', 'f/x.txt']) {
+  // (Under one top folder, since a run is one folder.)
+  await declare(s, folder, [split('top/link/x.txt'), split('top/f/x.txt'), split('top/ok/y.txt')]);
+  fs.mkdirSync(path.join(s.root, 'top'));
+  fs.symlinkSync(outside, path.join(s.root, 'top', 'link'));
+  fs.writeFileSync(path.join(s.root, 'top', 'f'), 'a file');
+  for (const rel of ['top/link/x.txt', 'top/f/x.txt']) {
     const r = await putFile(s, rel, Buffer.from('hi'), newId(), folder);
     assert.equal(r.status, 400, rel);
     assert.equal(r.json.error, 'bad path');
   }
   assert.deepEqual(fs.readdirSync(outside), []);
-  assert.deepEqual(names(s.root), ['f', 'link']);
+  assert.deepEqual(names(s.root), ['top/f', 'top/link']);
   // The check refuses the same paths up front.
-  const c = await (await declare(s, newId(), [split('link/x.txt'), split('f/x.txt')])).json();
+  const c = await (await declare(s, newId(), [split('top/link/x.txt'), split('top/f/x.txt')])).json();
   assert.deepEqual(c.files.map((f) => f.status), ['refused', 'refused']);
   // A symlink that stays inside the root is fine.
   fs.mkdirSync(path.join(s.root, 'real'));
-  fs.symlinkSync(path.join(s.root, 'real'), path.join(s.root, 'ok'));
-  assert.equal((await putFile(s, 'ok/y.txt', Buffer.from('hi'), newId(), folder)).status, 200);
+  fs.symlinkSync(path.join(s.root, 'real'), path.join(s.root, 'top', 'ok'));
+  assert.equal((await putFile(s, 'top/ok/y.txt', Buffer.from('hi'), newId(), folder)).status, 200);
 });
 
 // --- the plain route is as it was ----------------------------------------------
@@ -336,18 +339,18 @@ test('a replay of a finished upload id still gets its stored answer', async () =
 test('the cap holds through continuations: a finished file, another path or a new run are all refused', async () => {
   const s = await start({ FOLDER_UPLOAD_MAX_FILES: '2' });
   const folder = newId();
-  assert.equal((await declare(s, folder, [['a.txt'], ['b.txt']])).status, 200);
+  assert.equal((await declare(s, folder, [['t', 'a.txt'], ['t', 'b.txt']])).status, 200);
   const ids = [newId(), newId()];
-  assert.equal((await putFile(s, 'a.txt', Buffer.from('a'), ids[0], folder)).status, 200);
-  assert.equal((await putFile(s, 'b.txt', Buffer.from('b'), ids[1], folder)).status, 200);
-  for (const rel of ['a.txt', 'b.txt', 'c.txt']) {
+  assert.equal((await putFile(s, 't/a.txt', Buffer.from('a'), ids[0], folder)).status, 200);
+  assert.equal((await putFile(s, 't/b.txt', Buffer.from('b'), ids[1], folder)).status, 200);
+  for (const rel of ['t/a.txt', 't/b.txt', 't/c.txt']) {
     const r = await putFile(s, rel, Buffer.from('z'), newId(), folder, '&mode=replace');
     assert.equal(r.status, 400, rel);
   }
-  assert.equal((await declare(s, folder, [['a.txt']])).status, 400);
-  assert.equal((await declare(s, newId(), [['a.txt'], ['b.txt'], ['c.txt']])).status, 400);
-  assert.deepEqual(names(s.root), ['a.txt', 'b.txt']);
-  assert.equal(fs.readFileSync(path.join(s.root, 'a.txt'), 'utf8'), 'a');
+  assert.equal((await declare(s, folder, [['t', 'a.txt']])).status, 400);
+  assert.equal((await declare(s, newId(), [['t', 'a.txt'], ['t', 'b.txt'], ['t', 'c.txt']])).status, 400);
+  assert.deepEqual(names(s.root), ['t/a.txt', 't/b.txt']);
+  assert.equal(fs.readFileSync(path.join(s.root, 't', 'a.txt'), 'utf8'), 'a');
 });
 
 test('a blocked file counts as sent: the same path is not accepted again', async () => {
@@ -431,7 +434,7 @@ test('folder-check answers 413 over 1 MB and 400 over the file cap, creating not
   const over = await declare(s, newId(), [['a'], ['b'], ['c'], ['d']]);
   assert.equal(over.status, 400);
   assert.equal((await over.json()).error, 'too many files in one folder upload');
-  assert.equal((await declare(s, newId(), [['a'], ['b'], ['c']])).status, 200);
+  assert.equal((await declare(s, newId(), [['t', 'a'], ['t', 'b'], ['t', 'c']])).status, 200);
   assert.deepEqual(names(s.root), []);
 });
 
@@ -449,7 +452,8 @@ test('folder-done writes one upload_folder line with the counts and answers ok',
   const l = s.lines().filter((x) => x.action === 'upload_folder');
   assert.equal(l.length, 1);
   assert.equal(l[0].path, '/d');
-  for (const k of Object.keys(COUNTS)) assert.equal(l[0][k], COUNTS[k]);
+  for (const k of Object.keys(COUNTS)) if (k !== 'bytes') assert.equal(l[0][k], COUNTS[k]);
+  assert.equal(l[0].bytes, 0);   // nothing was saved under this run, whatever the client said
   assert.equal(l[0].result, undefined);
   assert.equal(doneRejected(s).length, 0);
 });
@@ -473,7 +477,7 @@ test('folder-done refuses bad summaries with a 400 and a rejected line', async (
   };
   const bad = [
     ['negative', { ...good, uploaded: -1 }],
-    ['fraction', { ...good, bytes: 1.5 }],
+    ['fraction', { ...good, leftOut: 1.5 }],
     ['string', { ...good, failed: '0' }],
     ['missing count', (({ leftOut, ...r }) => r)(good)],
     ['count over the cap', { ...good, files: 11 }],
@@ -535,4 +539,74 @@ test('activity type uploads includes the folder line', async () => {
   await done(s, { folder, dir: '/', name: 'd', ...COUNTS, files: 1, uploaded: 1, blocked: 0 });
   const j = await (await s.call('/api/activity?type=uploads')).json();
   assert.ok(j.items.some((e) => e.action === 'upload_folder' && e.path === '/d'));
+});
+
+// --- review fixes: a summary belongs to its run, and runs are not evicted while busy ----
+
+test('folder-done logs the declared destination and the bytes the server saw, not the client figure', async () => {
+  const s = await start();
+  fs.mkdirSync(path.join(s.root, 'up'));
+  const folder = newId();
+  const files = [['d', 'a.txt'], ['d', 'b.txt'], ['d', 'c.txt']];
+  await s.call('/api/folder-check', { method: 'POST', body: JSON.stringify({ dir: '/up', files, folder }) });
+  assert.equal((await putFile(s, 'up/d/a.txt', Buffer.from('12345'), newId(), folder)).status, 200);
+  assert.equal((await putFile(s, 'up/d/b.txt', Buffer.from('123'), newId(), folder)).status, 200);
+  const { bytes, ...rest } = COUNTS;
+  assert.equal((await done(s, { folder, dir: '/up', name: 'd', ...rest, bytes: 999999 })).status, 200);
+  const l = s.lines().filter((x) => x.action === 'upload_folder');
+  assert.equal(l.length, 1);
+  assert.equal(l[0].path, '/up/d');
+  assert.equal(l[0].bytes, 8);
+});
+
+test('folder-done accepts a summary without bytes', async () => {
+  const s = await start();
+  const folder = newId();
+  await declare(s, folder, [['d', 'a.txt']]);
+  const { bytes, ...rest } = COUNTS;
+  assert.equal((await done(s, { folder, dir: '/', name: 'd', ...rest, files: 1, uploaded: 1, blocked: 0 })).status, 200);
+});
+
+test('folder-done refuses another destination, wrong totals and leftOut over the cap', async () => {
+  const s = await start({ FOLDER_UPLOAD_MAX_FILES: '10' });
+  fs.mkdirSync(path.join(s.root, 'up'));
+  const good = { dir: '/', name: 'd', files: 3, uploaded: 2, blocked: 1, skipped: 0, failed: 0, bytes: 0, leftOut: 0 };
+  const bad = [
+    ['another name', { ...good, name: 'e' }],
+    ['another dir', { ...good, dir: '/up' }],
+    ['files fewer than declared', { ...good, files: 2 }],
+    ['files more than declared', { ...good, files: 4 }],
+    ['four outcomes over declared', { ...good, failed: 1 }],
+    ['leftOut over the cap', { ...good, leftOut: 11 }],
+  ];
+  for (const [label, body] of bad) {
+    const folder = newId();
+    await declare(s, folder, [['d', 'a.txt'], ['d', 'b.txt'], ['d', 'c.txt']]);
+    const before = doneRejected(s).length;
+    const r = await done(s, { folder, ...body });
+    assert.equal(r.status, 400, label);
+    assert.equal((await r.json()).error, 'bad folder summary', label);
+    assert.equal(doneRejected(s).length, before + 1, label);
+  }
+  assert.equal(s.lines().filter((l) => l.action === 'upload_folder' && !l.result).length, 0);
+});
+
+test('folder-check refuses a declaration with more than one top folder', async () => {
+  const s = await start();
+  for (const files of [[['a', 'x.txt'], ['b', 'y.txt']], [['a', 'x.txt'], ['y.txt']], []]) {
+    const r = await declare(s, newId(), files);
+    assert.equal(r.status, 400, JSON.stringify(files));
+    assert.equal((await r.json()).error, 'bad files');
+  }
+});
+
+test('64 fresh declarations do not cancel a run that is still uploading', async () => {
+  const s = await start();
+  const first = newId();
+  await declare(s, first, [['d', 'a.txt']]);
+  for (let i = 1; i < 64; i++) assert.equal((await declare(s, newId(), [['d', 'a.txt']])).status, 200);
+  const over = await declare(s, newId(), [['d', 'a.txt']]);
+  assert.equal(over.status, 429);
+  assert.deepEqual(await over.json(), { error: 'too many folder uploads in progress' });
+  assert.equal((await putFile(s, 'd/a.txt', Buffer.from('hi'), newId(), first)).status, 200);
 });
