@@ -511,7 +511,8 @@ summary says so.
 **Always left out,** with the reason shown: names the server refuses (ending
 in `.part` or `.part.json`, too long, or with characters that are not
 allowed), files deeper than the depth limit, and empty folders. Empty folders
-are not created.
+are not created. File names that contain a literal `%` followed by two hex
+digits, such as `report%20final.pdf`, are left out too.
 
 **Skip or replace.** By default a file that already exists is skipped and
 counted, never overwritten silently. Tick **Replace files that are already
