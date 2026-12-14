@@ -194,7 +194,9 @@ test('segmentProblem mirrors the server rules', () => {
   assert.equal(p('x'.repeat(200), true), null);
   assert.equal(p('é'.repeat(100), true), null);          // 200 bytes + 47 fits
   assert.equal(p('é'.repeat(105), true), 'name too long'); // 210 bytes + 47 does not
-  assert.equal(p('é'.repeat(105), false), 'name too long');
+  assert.equal(p('é'.repeat(105), false), null);           // a folder has no suffix to leave room for
+  assert.equal(p('é'.repeat(128), false), 'name too long'); // 256 bytes
+  assert.equal(p('é'.repeat(127), false), null);            // 254 bytes
 });
 
 test('classifyEntries keeps ordinary files and counts folders, bytes', () => {
@@ -282,4 +284,22 @@ test('text builders', () => {
   assert.equal(fc.hiddenNote(12), '12 hidden files uploaded; the list does not show hidden files');
   assert.equal(fc.hiddenNote(1), '1 hidden file uploaded; the list does not show hidden files');
   assert.equal(fc.hiddenNote(1200), '1,200 hidden files uploaded; the list does not show hidden files');
+});
+
+test('segmentProblem agrees with the server for every name, as folder and as file', () => {
+  const HEXN = 'x.' + 'ab'.repeat(16);
+  const names = ['é'.repeat(105), 'é'.repeat(128), 'é'.repeat(127), '%41', 'x.part', 'x.part.json', 'x.PART.JSON.tmp', HEXN, ' a', 'a ', 'notes..txt',
+    '..', '.', 'a\\b', 'a/b', 'a\0b', '', 'ok', 'x'.repeat(200), 'x'.repeat(201), 'x'.repeat(205), 'é'.repeat(100)];
+  for (const n of names) {
+    const asFolder = checkSegments([n, 'f'], { maxDepth: 16 }).ok;
+    const asFile = checkSegments([n], { maxDepth: 16 }).ok;
+    assert.equal(fc.segmentProblem(n, false) === null, asFolder, 'folder ' + JSON.stringify(n.slice(0, 12)) + n.length);
+    assert.equal(fc.segmentProblem(n, true) === null, asFile, 'file ' + JSON.stringify(n.slice(0, 12)) + n.length);
+  }
+});
+
+test('classifyEntries omits the count for an empty folder with a bad name', () => {
+  const r = cls([f('top/ok'), { path: 'top/.cache', dir: true, empty: true }]);
+  assert.deepEqual(r.leftOut, [{ path: 'top/.cache/', reason: 'hidden or system file' }]);
+  assert.deepEqual(js(fc.leftOutText(r.leftOut)), ['/.cache/']);
 });

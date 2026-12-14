@@ -19,14 +19,17 @@ function segmentProblem(seg, isFile) {
   if (seg.length > 200) return 'name not allowed';
   if (/\.part(\.json(\.tmp)?)?$/i.test(seg)) return 'name not allowed';
   if (isFile && /\.[0-9a-f]{32}$/i.test(seg)) return 'name not allowed';
-  // Room for the suffix the server adds while a file is still arriving.
-  if (new TextEncoder().encode(seg).length + 47 > 255) return 'name too long';
+  // A folder is held to the filesystem's 255 bytes; a file also needs room
+  // for the suffix the server adds while it is still arriving.
+  if (new TextEncoder().encode(seg).length + (isFile ? 47 : 0) > 255) return 'name too long';
   return null;
 }
 
 // Sorts picked entries into those to upload and those left out.
 // entries: { path: 'top/sub/x.txt', size } for files and
 // { path: 'top/empty', dir: true, empty: true } for folders with nothing in them.
+// The reason labels are this page's own: it says 'name not allowed' where the
+// server says 'file name too long' for a file over 200 characters.
 // A folder whose own name is the problem is listed once, with how many files
 // were under it. Names the server would refuse are left out whatever the
 // hidden-files choice is.
@@ -52,8 +55,8 @@ function classifyEntries(entries, { leaveOutHidden, maxDepth, maxFiles, baseDept
     if (bad >= 0 && (isDir || bad < last)) {
       const key = segs.slice(0, bad + 1).join('/') + '/';
       let row = folderRows.get(key);
-      if (!row) { row = { path: key, reason, count: 0 }; folderRows.set(key, row); leftOut.push(row); }
-      if (!isDir) row.count++;
+      if (!row) { row = { path: key, reason }; folderRows.set(key, row); leftOut.push(row); }
+      if (!isDir) row.count = (row.count || 0) + 1;
       continue;
     }
     if (bad >= 0) { leftOut.push({ path: e.path, reason }); continue; }
