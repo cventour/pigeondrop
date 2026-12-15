@@ -1,6 +1,10 @@
 # What's new
 
-## v1.10.0 — DRAFT, not approved
+## v1.10.1 — 15 December 2026
+
+- Fixed: **A bad web address no longer stops Pigeondrop.** A request with a broken address gets a plain "bad path" answer again, and Pigeondrop keeps running for everyone else. Version 1.10.0 was missing this fix.
+
+## v1.10.0 — 15 December 2026
 
 - New: **Upload a folder.** Drag a folder onto the page, or use the Upload folder button, and it arrives with its subfolders. You see what will be sent and what was left out before anything starts.
 - New: **The activity log has a summary line for each folder upload.** It shows how many files were uploaded, blocked, skipped or failed.
