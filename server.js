@@ -1464,8 +1464,16 @@ async function serveStatic(res, urlPath) {
 
 // --- server ----------------------------------------------------------------
 const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url, 'http://x');
-  const p = decodeURIComponent(url.pathname);
+  // A target that cannot be parsed or decoded is refused on every route. This
+  // runs before the router's try, so an exception here would end the process.
+  // It is not logged: it matches no route, so there is no action to record.
+  let url, p;
+  try {
+    url = new URL(req.url, 'http://x');
+    p = decodeURIComponent(url.pathname);
+  } catch {
+    return replyAndClose(req, res, 400, { error: 'bad path' });
+  }
 
   try {
     if (req.method === 'GET' && p === '/api/config') {

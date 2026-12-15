@@ -1,5 +1,9 @@
 # What's new
 
+## v1.9.1 — 15 December 2026
+
+- Fixed: **A bad web address no longer stops Pigeondrop.** A request with a broken address now gets a plain "bad path" answer, and Pigeondrop keeps running for everyone else.
+
 ## v1.9.0 — 9 December 2026
 
 - New: **Uploads resume.** If the connection drops partway through a big upload, Pigeondrop keeps what it already received and carries on from there instead of starting again. The upload shows when the connection was lost and when it will try again, and you can press Resume now.
