@@ -414,7 +414,16 @@ for (const leaveAfter of [0, 300]) test(`a client that leaves ${leaveAfter} ms a
       path: `/api/upload/a.txt${q(id, buf.length, 1000, folder)}`,
       headers: { 'user-agent': UA, 'content-length': buf.length } });
     req.on('error', () => {});
-    req.end(buf, () => setTimeout(() => { req.destroy(); resolve(); }, leaveAfter));
+    // Start the leave timer only once the server holds every byte, so the client
+    // never leaves before its body has arrived.
+    req.end(buf, async () => {
+      for (let i = 0; i < 100; i++) {
+        const h = await raw(s, 'HEAD', `/api/upload/a.txt${q(id, buf.length, 1000, folder)}`);
+        if (Number(h.headers['x-upload-offset']) === buf.length || (h.headers['x-upload-state'] && h.headers['x-upload-state'] !== 'open')) break;
+        await sleep(10);
+      }
+      setTimeout(() => { req.destroy(); resolve(); }, leaveAfter);
+    });
   });
   // The scan is still running; wait until the file has been saved.
   for (let i = 0; i < 60 && !fs.existsSync(path.join(s.root, 'a.txt')); i++) await sleep(100);
