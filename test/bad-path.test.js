@@ -70,6 +70,11 @@ const cases = [
   ['HEAD', 'HEAD /api/upload/a%zz?id=aa&size=1&lastModified=1 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n'],
   ['POST delete', 'POST /api/delete%zz HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{"target":"/a"}'],
   ['PUT upload with a body', 'PUT /api/upload/a%zz?id=aa&size=5&lastModified=1 HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello'],
+  // Plain requests with no folder=: 1.10.0 crashed on these.
+  ['plain GET of a file', 'GET /a%zz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n'],
+  ['plain PUT with no query', 'PUT /api/upload/a%zz HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello'],
+  // A folder upload refuses the bad escape itself, still with 400.
+  ['PUT folder upload', 'PUT /api/upload/a%zz?id=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&size=5&lastModified=1&folder=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello'],
 ];
 
 for (const [name, req] of cases) {
