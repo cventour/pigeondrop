@@ -1,7 +1,7 @@
 // Quick look tests. The server runs as a child process against a temp folder.
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import net from 'node:net';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -178,4 +178,262 @@ test('more than one character in four replaced has no preview', () => {
 
 test('a byte order mark stays in the text', () => {
   assert.deepEqual(previewText(Buffer.from('\ufeffa'), false), { text: '\ufeffa', invalid: false });
+});
+
+// --- GET /api/view ---------------------------------------------------------
+
+const CSP = "sandbox; default-src 'none'";
+const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const IMAGES = {
+  'a.png': ['image/png', bytes(PNG, 'png body')],
+  'a.jpg': ['image/jpeg', bytes([0xff, 0xd8, 0xff, 0xe0], 'jpeg body')],
+  'a.gif': ['image/gif', bytes('GIF89a', 'gif body')],
+  'a.webp': ['image/webp', bytes('RIFF', [1, 2, 3, 4], 'WEBP', 'webp body')],
+  'big.PNG': ['image/png', bytes(PNG, Buffer.alloc(3 * 1024 * 1024, 7))],
+};
+
+const put = (s, name, body) => fs.writeFileSync(path.join(s.files, name), body);
+const view = async (s, p, o) => {
+  const res = await s.call('/api/view' + p, o);
+  return { status: res.status, headers: res.headers, body: Buffer.from(await res.arrayBuffer()) };
+};
+const secured = (headers, what) => {
+  assert.equal(headers.get('x-content-type-options'), 'nosniff', what);
+  assert.equal(headers.get('content-security-policy'), CSP, what);
+  assert.equal(headers.get('cache-control'), 'no-store', what);
+};
+const views = (lines) => lines.filter((l) => l.action === 'view');
+
+test('text is served as plain text', async () => {
+  const s = await start();
+  const texts = {
+    'a.log': 'one\ntwo\n', 'A.TXT': '\ufeffupper \u03b1\u03b2\u03b3',
+    'page.html': '<script>alert(1)</script>',
+    'pic.svg': '<svg onload="alert(1)"><script>alert(2)</script></svg>',
+    'feed.xml': '<?xml version="1.0"?><rss/>', 'notes.md': '# notes',
+  };
+  for (const [name, text] of Object.entries(texts)) {
+    put(s, name, text);
+    const r = await view(s, '/' + name);
+    assert.equal(r.status, 200, name);
+    assert.equal(r.headers.get('content-type'), 'text/plain; charset=utf-8', name);
+    assert.deepEqual(r.body, Buffer.from(text), name);
+    secured(r.headers, name);
+    assert.equal(r.headers.get('x-file-size'), String(Buffer.byteLength(text)), name);
+    assert.equal(r.headers.get('x-preview-truncated'), 'false', name);
+    assert.equal(r.headers.get('x-preview-invalid-utf8'), 'false', name);
+  }
+});
+
+test('images are served with their verified type', async () => {
+  const s = await start();
+  for (const [name, [type, data]] of Object.entries(IMAGES)) {
+    put(s, name, data);
+    const r = await view(s, '/' + name);
+    assert.equal(r.status, 200, name);
+    assert.equal(r.headers.get('content-type'), type, name);
+    assert.equal(r.headers.get('content-length'), String(data.length), name);
+    assert.equal(r.headers.get('x-file-size'), String(data.length), name);
+    assert.equal(r.body.equals(data), true, name);
+    secured(r.headers, name);
+  }
+});
+
+test('anything else gets no preview', async () => {
+  const s = await start();
+  const zip = bytes('PK', [3, 4, 0x14, 0, 0, 0, 0, 0], 'zipped-content');
+  const files = {};
+  for (const ext of ['png', 'jpg', 'gif', 'webp', 'txt', 'log']) files['z.' + ext] = zip;
+  Object.assign(files, {
+    'png-inside.jpg': bytes(PNG, 'png body'), 'empty.png': Buffer.alloc(0), 'short.png': PNG.subarray(0, 3),
+    'a.zip': zip, 'a.pdf': Buffer.from('%PDF-1.7 pdf body'), 'README': Buffer.from('read me'),
+    'a.svgz': Buffer.from('<svg/>'),
+  });
+  for (const [name, data] of Object.entries(files)) {
+    put(s, name, data);
+    const r = await view(s, '/' + name);
+    assert.equal(r.status, 415, name);
+    assert.equal(r.body.toString(), JSON.stringify({ error: NO_PREVIEW }), name);
+    secured(r.headers, name);
+    if (data.length) assert.equal(r.body.includes(data), false, name);
+  }
+});
+
+test('truncation', async () => {
+  const s = await start();
+  const cases = [
+    ['zero.txt', Buffer.alloc(0), 0, false],
+    ['five.txt', Buffer.from('hello'), 5, false],
+    ['max.txt', Buffer.alloc(VIEW_MAX, 'a'), VIEW_MAX, false],
+    ['over.txt', Buffer.alloc(VIEW_MAX + 1, 'a'), VIEW_MAX, true],
+    ['euro.txt', bytes(Buffer.alloc(VIEW_MAX - 1, 'a'), '\u20ac tail'), VIEW_MAX - 1, true],
+  ];
+  for (const [name, data, length, truncated] of cases) {
+    put(s, name, data);
+    const r = await view(s, '/' + name);
+    assert.equal(r.status, 200, name);
+    assert.equal(r.body.equals(data.subarray(0, length)), true, name);
+    assert.equal(r.headers.get('x-file-size'), String(data.length), name);
+    assert.equal(r.headers.get('x-preview-truncated'), String(truncated), name);
+    assert.equal(r.headers.get('x-preview-invalid-utf8'), 'false', name);
+  }
+});
+
+test('invalid UTF-8 is replaced and said so', async () => {
+  const s = await start();
+  put(s, 'latin.txt', Buffer.from('hello w\xf6rld', 'latin1'));
+  const r = await view(s, '/latin.txt');
+  assert.equal(r.status, 200);
+  assert.equal(r.headers.get('x-preview-invalid-utf8'), 'true');
+  assert.equal(r.body.toString(), 'hello w\ufffdrld');
+});
+
+test('paths answer exactly like download', async () => {
+  const s = await start();
+  const secret = 'SENTINEL-outside-the-folder';
+  fs.writeFileSync(path.join(s.dir, 'secret.txt'), secret);
+  fs.mkdirSync(path.join(s.files, 'sub'));
+  const partials = ['x.part', 'x.PART', 'x.part.json', 'x.part.json.tmp'];
+  // Written after the start, so the startup scan does not remove them.
+  for (const name of partials) put(s, name, 'unfinished');
+  // Sent raw, so the client cannot tidy a path before the server sees it.
+  const ask = async (p) => {
+    const reply = await raw(s.port, `GET ${p} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n`);
+    const at = reply.indexOf('\r\n\r\n');
+    return { status: Number(reply.split(' ')[1]), head: reply.slice(0, at), body: reply.slice(at + 4), reply };
+  };
+  for (const x of ['../secret.txt', '..%2Fsecret.txt', '%2e%2e/secret.txt', '/etc/passwd', '%zz', '%00',
+    'missing.txt', 'sub', '', ...partials]) {
+    const [v, d] = [await ask('/api/view/' + x), await ask('/api/download/' + x)];
+    assert.ok([400, 404].includes(v.status), `${x}: ${v.status}`);
+    assert.equal(v.status, d.status, x);
+    assert.deepEqual(JSON.parse(v.body), JSON.parse(d.body), x);
+    assert.equal(v.reply.includes(secret), false, x);
+    assert.equal(d.reply.includes(secret), false, x);
+    // ".." segments are folded away before routing, so those never reach the view route.
+    if (new URL('/api/view/' + x, 'http://x').pathname.startsWith('/api/view/')) {
+      assert.match(v.head, /^content-security-policy: sandbox; default-src 'none'\r?$/im, x);
+      assert.match(v.head, /^cache-control: no-store\r?$/im, x);
+      assert.match(v.head, /^x-content-type-options: nosniff\r?$/im, x);
+    }
+  }
+  // The other spellings of the route carry the headers too.
+  for (const p of ['/api/view', '/api/%76iew/missing.txt']) secured((await s.call(p)).headers, p);
+  assert.deepEqual(views(s.lines()), []);
+});
+
+test('names with spaces, punctuation and Greek letters open', async () => {
+  const s = await start();
+  for (const name of ['a b.txt', 'no #1.txt', 'why?.txt', '100%.txt', '\u03b1\u03b2\u03b3.txt']) {
+    if (name.includes('?') && process.platform === 'win32') continue;
+    put(s, name, 'body of ' + name);
+    const r = await view(s, '/' + encodeURIComponent(name));
+    assert.equal(r.status, 200, name);
+    assert.equal(r.body.toString(), 'body of ' + name);
+  }
+});
+
+test('a FIFO gets no preview and does not block', { skip: process.platform === 'win32' }, async () => {
+  const s = await start();
+  assert.equal(spawnSync('mkfifo', [path.join(s.files, 'pipe.txt')]).status, 0);
+  const r = await view(s, '/pipe.txt', { signal: AbortSignal.timeout(10000) });
+  assert.equal(r.status, 415);
+  assert.equal(r.body.toString(), JSON.stringify({ error: NO_PREVIEW }));
+});
+
+test('an unreadable file does not reveal a host path',
+  { skip: process.platform === 'win32' || process.getuid?.() === 0 }, async () => {
+    const s = await start();
+    for (const name of ['locked.txt', 'locked.png']) {
+      put(s, name, 'hidden');
+      fs.chmodSync(path.join(s.files, name), 0o000);
+      const r = await view(s, '/' + name);
+      assert.equal(r.status, 500, name);
+      assert.deepEqual(JSON.parse(r.body), { error: 'could not read the file' }, name);
+      assert.equal(r.body.includes(path.basename(s.dir)), false, name);
+      secured(r.headers, name);
+    }
+    put(s, 'ok.txt', 'ok');
+    await view(s, '/ok.txt');
+    assert.deepEqual(views(await s.waitFor((l) => l.length)).map((l) => l.path), ['/ok.txt']);
+  });
+
+test('logging: one line per preview', async () => {
+  const s = await start();
+  fs.mkdirSync(path.join(s.files, 'sub'));
+  put(s, 'sub/a.txt', 'CONTENTS-not-for-the-log');
+  put(s, 'a.png', IMAGES['a.png'][1]);
+  put(s, 'large.log', Buffer.alloc(VIEW_MAX + 10, 'a'));
+  put(s, 'a.zip', 'zip');
+  // Neither of these is a preview.
+  await view(s, '/missing.txt');
+  await view(s, '/sub');
+  const want = [
+    { path: '/sub/a.txt', size: 24, result: 'completed' },
+    { path: '/a.png', size: IMAGES['a.png'][1].length, result: 'completed' },
+    { path: '/large.log', size: VIEW_MAX + 10, result: 'completed', truncated: true },
+    { path: '/a.zip', size: 3, result: 'no_preview' },
+  ];
+  for (let i = 0; i < want.length; i++) {
+    await view(s, want[i].path);
+    await s.waitFor((l) => l.length > i);
+  }
+  const got = s.lines().map(({ ts, ip, ua, ...rest }) => rest);
+  assert.deepEqual(got, want.map((w) => ({ action: 'view', ...w })));
+  const text = fs.readFileSync(s.logFile, 'utf8');
+  assert.equal(text.includes('CONTENTS'), false);
+  assert.equal(text.includes(path.basename(s.dir)), false);
+  const { items } = await (await s.call('/api/activity?type=all')).json();
+  assert.equal(views(items).length, want.length);
+});
+
+test('a client that leaves is logged as aborted', async () => {
+  const s = await start();
+  const size = 32 * 1024 * 1024;      // more than the socket buffers hold
+  put(s, 'huge.png', PNG);
+  fs.truncateSync(path.join(s.files, 'huge.png'), size);
+  await new Promise((resolve, reject) => {
+    const sock = net.connect(s.port, '127.0.0.1');
+    sock.on('error', reject);
+    sock.once('data', () => { sock.destroy(); resolve(); });
+    sock.write('GET /api/view/huge.png HTTP/1.1\r\nHost: x\r\n\r\n');
+  });
+  const lines = views(await s.waitFor((l) => l.length));
+  assert.equal(lines.length, 1);
+  assert.equal(lines[0].result, 'aborted');
+  assert.equal(lines[0].size, size);
+  assert.ok(lines[0].sent < size, `sent ${lines[0].sent}`);
+});
+
+test('a preview works without the activity log', async () => {
+  const off = await start({ ACTIVITY_LOG: 'off' });
+  put(off, 'a.txt', 'hi');
+  assert.equal((await view(off, '/a.txt')).body.toString(), 'hi');
+  assert.equal(fs.existsSync(off.logFile), false);
+
+  const broken = await start();
+  fs.mkdirSync(broken.logFile);
+  put(broken, 'a.txt', 'hi');
+  for (let i = 0; i < 2; i++) assert.equal((await view(broken, '/a.txt')).body.toString(), 'hi');
+});
+
+test('QUICK_LOOK=off turns previews off', async () => {
+  for (const value of ['off', 'OFF']) {
+    const s = await start({ QUICK_LOOK: value });
+    put(s, 'a.txt', 'hi');
+    assert.equal((await (await s.call('/api/config')).json()).quickLook, false, value);
+    for (const p of ['/a.txt', '/missing.txt', '/../x']) {
+      const r = await view(s, p);
+      assert.equal(r.status, 404, value + p);
+      assert.deepEqual(JSON.parse(r.body), { error: 'not found' }, value + p);
+      if (p !== '/../x') secured(r.headers, value + p);
+    }
+    assert.deepEqual(s.lines(), [], value);
+  }
+  for (const value of [undefined, 'on', 'banana']) {
+    const s = await start({ QUICK_LOOK: value });
+    put(s, 'a.txt', 'hi');
+    assert.equal((await (await s.call('/api/config')).json()).quickLook, true, String(value));
+    assert.equal((await view(s, '/a.txt')).status, 200, String(value));
+  }
 });

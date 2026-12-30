@@ -22,6 +22,7 @@ import { pipeline } from 'node:stream/promises';
 import { settingsDiff } from './settings-diff.js';
 import { parseUploadQuery, partName, sidecarName, isPartialName, nameTooLong, redactId, writeSidecar, scanPartials, sweepPartials, pickEvictable, outstandingBytes, enoughSpace, ID_RE } from './resume.js';
 import { parseFolderPath, checkSegments, folderCaps, createFolderRuns } from './folder.js';
+import { VIEW_MAX, NO_PREVIEW, viewKind, imageMatches, previewText } from './view.js';
 
 // Before anything touches disk or network: no folder is created, nothing listens.
 if (process.argv.includes('--help') || process.argv.includes('-h')) {
@@ -40,6 +41,7 @@ Settings are environment variables, all optional:
   SETTINGS_FILE             Where changes made on the Settings page are kept
                             (default: settings.json; the README says where)
   ACTIVITY_LOG              Set to off to stop the activity log (default: on)
+  QUICK_LOOK                Set to off to stop previews in the page (default: on)
   PARTIAL_UPLOADS_MAX       Unfinished uploads held at once (default: 16)
   PARTIAL_TTL_HOURS         Hours before an unfinished upload is removed (default: 24)
   FOLDER_UPLOAD_MAX_DEPTH   Folder levels an uploaded folder may go (default: 16)
@@ -75,6 +77,7 @@ const SETTINGS_FILE = path.resolve(process.env.SETTINGS_FILE
 // Branding is configuration, not code: one binary, any deployment.
 const TITLE = process.env.REPO_TITLE || 'Pigeondrop';
 const SUBTITLE = process.env.REPO_SUBTITLE || 'Drop files in. Take files out.';
+const QUICK_LOOK_ON = String(process.env.QUICK_LOOK || '').toLowerCase() !== 'off';
 
 // Unfinished resumable uploads: how many the server will hold at once, and how
 // long one may sit untouched before it is cleaned up.
@@ -1424,6 +1427,90 @@ async function download(req, res, rel) {
   await pipeline(fs.createReadStream(full), count, res).catch(() => {});
 }
 
+// --- quick look ------------------------------------------------------------
+// Every answer on the view route, errors too: nothing it serves may run or be kept.
+function viewHeaders(res) {
+  res.setHeader('content-security-policy', "sandbox; default-src 'none'");
+  res.setHeader('cache-control', 'no-store');
+}
+
+async function view(req, res, rel) {
+  const { full, st, code, error } = await resolveFile(rel);
+  if (code) return json(res, code, { error });
+  // One line per preview, written when the response ends. An error answered
+  // instead of a preview writes none.
+  const kind = st.isFile() && viewKind(path.basename(full));
+  let size = st.size, sent = kind?.kind === 'image' ? 0 : undefined;
+  let truncated = false, refused = false, failed = false;
+  const record = () => {
+    if (failed) return;
+    const outcome = refused ? { result: 'no_preview' }
+      : res.writableFinished ? { result: 'completed' }
+      : { result: 'aborted', ...(sent !== undefined && { sent }) };
+    logActivity(req, 'view', { path: relPath(full), size, ...outcome, ...(truncated && { truncated }) });
+  };
+  // A client that left during the lookup has had its 'close' already.
+  if (res.destroyed) return record();
+  res.on('close', record);
+  const noPreview = () => { refused = true; json(res, 415, { error: NO_PREVIEW }); };
+  if (!kind) return noPreview();
+
+  let handle;
+  try {
+    // Non-blocking, so a file swapped for a FIFO since the stat cannot hang the open.
+    handle = await fsp.open(full, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK || 0));
+    const now = await handle.stat();
+    if (!now.isFile()) return noPreview();
+    size = now.size;
+
+    if (kind.kind === 'text') {
+      // One byte past the limit only says whether there is more.
+      const buf = Buffer.allocUnsafe(VIEW_MAX + 1);
+      let n = 0;
+      while (n < buf.length) {
+        const { bytesRead } = await handle.read(buf, n, buf.length - n, n);
+        if (!bytesRead) break;
+        n += bytesRead;
+      }
+      size = Math.max(size, n);
+      const cut = n > VIEW_MAX;
+      const shown = previewText(buf.subarray(0, Math.min(n, VIEW_MAX)), cut);
+      if (!shown) return noPreview();
+      truncated = cut;
+      const body = Buffer.from(shown.text);
+      res.writeHead(200, {
+        'content-type': 'text/plain; charset=utf-8', 'content-length': body.length,
+        'x-file-size': size, 'x-preview-truncated': String(cut),
+        'x-preview-invalid-utf8': String(shown.invalid),
+      });
+      return res.end(body);
+    }
+
+    const head = Buffer.alloc(12);
+    const { bytesRead } = await handle.read(head, 0, head.length, 0);
+    if (!imageMatches(kind.type, head.subarray(0, bytesRead))) return noPreview();
+    if (res.destroyed) return;
+    res.writeHead(200, { 'content-type': kind.type, 'content-length': size, 'x-file-size': size });
+    // From the handle that was checked, not the path again. A file that shrank
+    // must not end as if it were whole.
+    const source = handle.createReadStream({ start: 0, end: size - 1 });
+    const count = new Transform({
+      transform(c, _e, cb) { sent += c.length; cb(null, c); },
+      flush(cb) { cb(sent < size ? new Error('file shrank') : null); },
+    });
+    // The stream holds the handle open until it is destroyed.
+    await pipeline(source, count, res).catch(() => res.destroy()).finally(() => source.destroy());
+  } catch (err) {
+    if (res.headersSent) return res.destroy();
+    failed = true;
+    if (err.code === 'ENOENT' || err.code === 'ENOTDIR') return json(res, 404, { error: 'not found' });
+    // Never the raw message: it names a path on this host.
+    json(res, 500, { error: 'could not read the file' });
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+}
+
 // --- zip -------------------------------------------------------------------
 // Folders and multi-file selections download as one zip, written by hand
 // rather than by a library. The archive streams: each entry is deflated as it
@@ -1650,12 +1737,15 @@ const server = http.createServer(async (req, res) => {
   // runs before the router's try, so an exception here would end the process.
   // It is not logged: it matches no route, so there is no action to record.
   // The one exception is a folder upload, which judges a bad escape itself.
+  // new URL folds ".." and backslashes, so some checks judge the path as it was sent.
+  const rawPath = req.url.split('?')[0];
   let url;
   try { url = new URL(req.url, 'http://x'); }
-  catch { return replyAndClose(req, res, 400, { error: 'bad path' }); }
-  // new URL has already folded ".." and backslashes, so a folder upload judges the
-  // path as it was sent.
-  const rawPath = req.url.split('?')[0];
+  catch {
+    if (rawPath.startsWith('/api/view/')) viewHeaders(res);
+    return replyAndClose(req, res, 400, { error: 'bad path' });
+  }
+  if (url.pathname.startsWith('/api/view/')) viewHeaders(res);
   const wantsFolder = (decoded) => (req.method === 'PUT' || req.method === 'HEAD') && url.searchParams.has('folder')
     && (rawPath.startsWith('/api/upload/') || (decoded || '').startsWith('/api/upload/'));
   let p;
@@ -1665,11 +1755,13 @@ const server = http.createServer(async (req, res) => {
     if (!wantsFolder(null)) return replyAndClose(req, res, 400, { error: 'bad path' });
     p = url.pathname;
   }
+  // Again once decoded, for a route spelled with escapes.
+  if (p === '/api/view' || p.startsWith('/api/view/')) viewHeaders(res);
 
   try {
     if (req.method === 'GET' && p === '/api/config') {
       return json(res, 200, { title: TITLE, subtitle: SUBTITLE, root: path.basename(ROOT),
-                              activityLog: ACTIVITY_ON, folderUpload: { ...FOLDER_CAPS } });
+                              activityLog: ACTIVITY_ON, quickLook: QUICK_LOOK_ON, folderUpload: { ...FOLDER_CAPS } });
     }
 
     if (req.method === 'GET' && p === '/api/activity') {
@@ -1735,6 +1827,11 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'GET' && p.startsWith('/api/download/')) {
       return await download(req, res, p.slice('/api/download'.length));
+    }
+
+    if (req.method === 'GET' && p.startsWith('/api/view/')) {
+      if (!QUICK_LOOK_ON) return json(res, 404, { error: 'not found' });
+      return await view(req, res, p.slice('/api/view'.length));
     }
 
     // A form POST rather than fetch, so the browser runs the download itself:
