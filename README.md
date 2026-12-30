@@ -435,6 +435,7 @@ All optional, all environment variables, identical on every platform.
 | `SETTINGS_FILE` | `$STATE_DIRECTORY/settings.json` under systemd, else `settings.json` beside `server.js` (in the working directory when run through npx or a global install) | Where changes made on the Settings page are kept. Mode 600; not in the managed directory. It must be somewhere the service can write. |
 | `ACTIVITY_LOG` | on | `off` stops the [activity log](#activity-log) |
 | `ACTIVITY_LOG_MAX_BYTES` | `10485760` (10 MB) | Size at which the activity log is rotated |
+| `QUICK_LOOK` | on | `off` turns [Quick look](#quick-look) off |
 | `PARTIAL_UPLOADS_MAX` | `16` | How many unfinished [resumable uploads](#design-notes) the server holds at once. A new one is refused with 429 until another finishes or expires. |
 | `PARTIAL_TTL_HOURS` | `24` | Hours of inactivity after which an unfinished upload is removed |
 | `FOLDER_UPLOAD_MAX_DEPTH` | `16` | How many folder levels an [uploaded folder](#upload-a-folder) may go below the served folder. Deeper files are left out. |
@@ -539,12 +540,35 @@ before. The `folder=<id>` parameter is what the page uses for folder uploads.
 It needs a list declared first through `POST /api/folder-check`, and is not
 meant for scripts.
 
+## Quick look
+
+The eye button on a file shows it on the page, without downloading it first.
+
+**Text** gets line numbers and a **Copy text** button: `.log`, `.txt`, `.json`,
+`.jsonl`, `.ndjson`, `.csv`, `.tsv`, `.conf`, `.cfg`, `.ini`, `.md`,
+`.markdown`, `.yaml`, `.yml`, `.toml`, `.sh`, `.py`, `.js`, `.mjs`, `.cjs`,
+`.ts`, `.css`, `.sql`, `.ps1`, `.eml`, `.html`, `.htm`, `.xhtml`, `.shtml`,
+`.svg`, `.xml`, `.xsl`, `.xslt`, `.xsd`, `.rss`, `.atom` and `.plist`. HTML,
+SVG, XML and Markdown show as plain text, and nothing in a file is run. Only the
+first 1 MB of a larger file is shown, and that part is what **Copy text**
+copies.
+
+**Images** are `.png`, `.jpg`, `.jpeg`, `.gif` and `.webp`.
+
+Anything else says `No preview, download it instead.` So does an image whose
+contents do not match its name, and a text file that looks binary: one with a
+NUL byte, many other control bytes, or too much that is not UTF-8.
+
+Each preview is logged as `view` in the [activity log](#activity-log), and a
+refused one with the result `no_preview`. Set `QUICK_LOOK=off` to turn Quick
+look off: the eye button goes away and `/api/view` returns 404.
+
 ## Activity log
 
 Pigeondrop appends one line to `activity.log` for each upload, download, delete,
 rename, new folder and settings change, for each upload the scanner blocked
 or could not scan, and for each request that was refused (a name already taken,
-a bad path). A download is logged when it ends, as completed or aborted with
+a bad path). A [quick look](#quick-look) is logged as `view`. A download is logged when it ends, as completed or aborted with
 the bytes sent. An upload that replaced a file says so. An upload that was resumed after a dropped connection carries `resumed: N` when it was resumed N times, and the page shows it as "resumed N×". A whole [folder upload](#upload-a-folder) also gets one line of its own, `upload_folder`, shown as "folder upload" and listed under the Uploads filter. Its path is the destination folder, and it counts the files, how many were uploaded, blocked, skipped and failed, the bytes, and what was left out. Each line has the time, the client IP, the browser's user
 agent and the path inside the served folder. Open it from the Activity button,
 filter it, and export it as CSV.
@@ -586,6 +610,10 @@ Every client-supplied path is resolved and checked against the root before
 use, so `../../etc` lands inside the managed directory rather than outside it.
 Names for rename and mkdir must be a single path component — a separator is
 refused rather than stripped. Filenames render as text, never as markup.
+
+Every response sends `X-Content-Type-Options: nosniff`, so a browser does not
+guess a file's type. [Quick look](#quick-look) responses also send a sandbox
+`Content-Security-Policy`.
 
 Because anyone who can reach the page can open Settings, they can also make
 the server connect to any host and port, which is a way to probe the network

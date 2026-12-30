@@ -1,5 +1,14 @@
 # What's new
 
+## v1.11.0 — (undated)
+
+- New: **Quick look.** Press the eye button on a file to see a log, text file or image on the page without downloading it first. Text has line numbers and a Copy text button.
+- New: **Large text files show their first 1 MB.** The page says so, and Download still gets the whole file.
+- New: **Web pages and drawings show as plain text.** HTML, SVG and XML files are never opened as pages, so nothing inside them runs.
+- New: **The activity log records each quick look.** The entries are in the Activity window and in the CSV export.
+- New: **Quick look can be turned off.** Set QUICK_LOOK to off and the eye button goes away.
+- Changed: **Browsers are told not to guess file types.** Every answer from Pigeondrop now carries that instruction.
+
 ## v1.10.1 — 15 December 2026
 
 - Fixed: **A bad web address no longer stops Pigeondrop.** A request with a broken address gets a plain "bad path" answer again, and Pigeondrop keeps running for everyone else. Version 1.10.0 was missing this fix.

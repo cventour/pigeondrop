@@ -15,7 +15,7 @@ const covered = (rel) => files.some((f) => {
 
 test('every local module the server imports ships in the package', () => {
   const seen = [];
-  for (const src of ['server.js', 'resume.js', 'folder.js']) {
+  for (const src of ['server.js', 'resume.js', 'folder.js', 'view.js']) {
     const dir = path.posix.dirname(src);
     const text = fs.readFileSync(path.join(root, src), 'utf8');
     for (const m of text.matchAll(/^\s*import\b[^'"]*?from\s+['"](\.{1,2}\/[^'"]+)['"]/gm)) {
@@ -25,6 +25,10 @@ test('every local module the server imports ships in the package', () => {
     }
   }
   assert.ok(seen.includes('resume.js'), `imports found: ${seen}`);
+});
+
+test('the preview module ships in the package', () => {
+  assert.ok(covered('view.js'));
 });
 
 test('the folder client script ships in the package', () => {

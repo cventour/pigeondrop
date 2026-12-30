@@ -33,6 +33,7 @@ for (const flag of ['--help', '-h']) {
       assert.equal(r.status, 0, r.stderr);
       assert.match(r.stdout, /REPO_ROOT/);
       assert.match(r.stdout, /FOLDER_UPLOAD_MAX_FILES/);
+      assert.match(r.stdout, /QUICK_LOOK/);
       assert.match(r.stdout, /https:\/\/github\.com\/cventour\/pigeondrop#readme/);
       assert.equal(fs.existsSync(root), false, 'REPO_ROOT must not be created');
       assert.equal(fs.existsSync(settings), false, 'SETTINGS_FILE must not be created');
