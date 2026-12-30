@@ -197,7 +197,7 @@ button.act[hidden]{display:none}
    sideways. */
 #ql-box{max-height:50vh;overflow:auto;border:1px solid var(--rule);background:var(--rail);
   font-family:var(--mono);font-size:.8rem;
-  display:grid;grid-template-columns:minmax(100%,max-content)}
+  display:grid;grid-template-columns:minmax(max-content,1fr)}
 #ql-box:has(img){display:block}   /* or an image would widen the column */
 /* Off-screen blocks are not laid out: their height comes from the line count,
    and their width is remembered so the sideways scroll keeps its length. */

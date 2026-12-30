@@ -852,6 +852,13 @@ test('page: the footnote about text is hidden under an image', () => {
   assert.match(PAGE, /^\.qlook:has\(#ql-box img\) \.ql-foot small\{display:none\}$/m);
 });
 
+// With 100% as the minimum, a maximum smaller than it is ignored, and Chrome
+// leaves the column at the box width: long lines are clipped, with no scrolling
+// to them. max-content as the minimum keeps them; 1fr fills the box for short files.
+test('page: the column of lines is as wide as its longest, and no narrower than the box', () => {
+  assert.match(PAGE, /^#ql-box\{[^}]*grid-template-columns:minmax\(max-content,1fr\)\}/m);
+});
+
 test('page: the activity log names previews', () => {
   assert.match(PAGE, /const ACTION_LABEL = \{[^}]*\bview:'view'/);
   const source = PAGE.match(/^const logDetail = [\s\S]*?;$/m)[0];
