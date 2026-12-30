@@ -6,6 +6,12 @@ const QL_BLOCK = 500;
 const QL_IMAGES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'];
 const QL_NO_PREVIEW = 'No preview, download it instead.';
 
+// What the meta line calls a file it cannot show.
+function quickKind(name) {
+  const dot = name.lastIndexOf('.');
+  return dot > 0 && dot < name.length - 1 ? name.slice(dot + 1).toLowerCase() : 'file';
+}
+
 // A final line break ends the last line; it does not start another.
 function quickLines(text) {
   if (!text) return [];
@@ -88,6 +94,8 @@ function makeQuickLook({ els, url, size, changed, focusRow }) {
   // The box keeps the last file's offset, and only takes a new one once it has content.
   const rewind = () => { els.box.scrollTop = 0; els.box.scrollLeft = 0; };
 
+  const noPreview = (name, bytes) => show(`${quickKind(name)} · ${size(bytes)}`, QL_NO_PREVIEW);
+
   function showText(body, headers, bytes) {
     text = body;
     const lines = quickLines(body);
@@ -115,7 +123,7 @@ function makeQuickLook({ els, url, size, changed, focusRow }) {
       if (t !== token) return;
       img.remove();
       revoke();
-      show(size(bytes), QL_NO_PREVIEW);
+      noPreview(name, bytes);
     };
     img.src = objectUrl;
     els.box.append(img);
@@ -140,21 +148,21 @@ function makeQuickLook({ els, url, size, changed, focusRow }) {
       const type = res.headers.get('content-type') || '';
       const total = Number(res.headers.get('x-file-size') ?? bytes);
       if (res.status === 404) return show('', 'This file is no longer there.');
-      if (res.status === 415) return show(size(total), QL_NO_PREVIEW);
+      if (res.status === 415) return noPreview(name, total);
       if (!res.ok) {
         // A proxy in between may answer with something that is not JSON.
-        const why = await res.json().then((j) => j.error, () => null);
+        const why = await res.json().then((j) => j?.error, () => null);
         if (t === token) show('', 'Could not open this file: ' + (why || 'HTTP ' + res.status));
         return;
       }
       if (type.startsWith('text/plain')) {
-        // Not res.text(), which drops a byte order mark: Copy gives the file as it is.
-        const buf = await res.arrayBuffer();
-        if (t === token) showText(new TextDecoder('utf-8', { ignoreBOM: true }).decode(buf), res.headers, total);
+        // text() drops a byte order mark, so Copy does not paste one.
+        const body = await res.text();
+        if (t === token) showText(body, res.headers, total);
       } else if (QL_IMAGES.includes(type)) {
         const blob = await res.blob();
         if (t === token) showImage(blob, name, total, t);
-      } else show(size(total), QL_NO_PREVIEW);
+      } else noPreview(name, total);
     } catch (e) {
       // Our own abort ends up here too, always with an old token.
       if (t === token) show('', 'Could not open this file: ' + e.message);

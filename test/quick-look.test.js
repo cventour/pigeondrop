@@ -474,7 +474,7 @@ function browser({ secure = true, copyOk = true } = {}) {
   const calls = [], made = [], revoked = [], timers = new Map();
   let timer = 0;
   const ctx = {
-    document: doc, TextDecoder, AbortController,
+    document: doc, AbortController,
     window: { isSecureContext: secure },
     navigator: { clipboard: { writeText: async (t) => { if (!copyOk) throw new Error('denied'); doc.copied.push(t); } } },
     URL: { createObjectURL: () => { made.push('blob:' + made.length); return made.at(-1); }, revokeObjectURL: (u) => revoked.push(u) },
@@ -548,7 +548,7 @@ test('the button is only for files, and only when switched on', () => {
   assert.equal(opened, 1);
 });
 
-test('text shows with numbers, and Copy gives the reply exactly', async () => {
+test('text shows with numbers, and Copy gives it without a byte order mark', async () => {
   const p = panel();
   const text = '\ufeff' + Array.from({ length: 1200 }, (_, i) => 'row ' + i).join('\r\n') + '\r\n';
   const done = p.ql.open('/a.log', 'a.log', 5);
@@ -569,7 +569,7 @@ test('text shows with numbers, and Copy gives the reply exactly', async () => {
   assert.deepEqual([numbers.length, numbers[0], numbers[500], numbers.at(-1)], [1200, '1', '501', '1200']);
   assert.equal(p.els.copy.disabled, false);
   await p.els.copy.onclick();
-  assert.deepEqual(p.doc.copied, [text]);
+  assert.deepEqual(p.doc.copied, [text.slice(1)]);
   assert.equal(p.els.said.textContent, 'Copied');
   assert.deepEqual([...p.timers.values()].map((t) => t.ms), [2000]);
   [...p.timers.values()][0].fn();
@@ -660,12 +660,13 @@ test('markup in a file or its name stays text', async () => {
 test('failures say what happened and leave Copy off', async () => {
   const p = panel();
   const cases = [
-    ['no preview', jsonReply(415, { error: NO_PREVIEW }), '9 B', NO_PREVIEW],
-    ['another type', new Response('%PDF', { headers: { 'content-type': 'application/pdf' } }), '9 B', NO_PREVIEW],
-    ['svg as an image', imageReply('image/svg+xml'), '7 B', NO_PREVIEW],
+    ['no preview', jsonReply(415, { error: NO_PREVIEW }), 'file · 9 B', NO_PREVIEW],
+    ['another type', new Response('%PDF', { headers: { 'content-type': 'application/pdf' } }), 'file · 9 B', NO_PREVIEW],
+    ['svg as an image', imageReply('image/svg+xml'), 'file · 7 B', NO_PREVIEW],
     ['gone', jsonReply(404, { error: 'not found' }), '', GONE],
     ['server error', jsonReply(500, { error: 'could not read the file' }), '', 'Could not open this file: could not read the file'],
     ['proxy page', new Response('<h1>Bad gateway</h1>', { status: 502 }), '', 'Could not open this file: HTTP 502'],
+    ['null body', jsonReply(500, null), '', 'Could not open this file: HTTP 500'],
   ];
   for (const [what, res, meta, note] of cases) {
     await p.show('ok.txt', textReply('earlier'));
@@ -682,6 +683,16 @@ test('failures say what happened and leave Copy off', async () => {
   await p.els.copy.onclick();
   assert.deepEqual(p.doc.copied, []);
   assert.equal(p.made.length, 0);
+});
+
+test('a file with no preview is named by its extension', async () => {
+  const p = panel();
+  for (const [name, type] of [
+    ['a.zip', 'zip'], ['Backup.tar.GZ', 'gz'], ['README', 'file'], ['.env', 'file'], ['odd.', 'file'],
+  ]) {
+    await p.show(name, jsonReply(415, { error: NO_PREVIEW }), 204);
+    assert.deepEqual(p.says(), { meta: type + ' · 204 B', note: NO_PREVIEW }, name);
+  }
 });
 
 test('an image is fetched once and its URL is revoked once', async () => {
@@ -704,7 +715,7 @@ test('an image is fetched once and its URL is revoked once', async () => {
   await p.show('broken.png', imageReply());
   const [img] = p.els.box.kids;
   img.onerror();
-  assert.deepEqual(p.says(), { meta: '7 B', note: NO_PREVIEW });
+  assert.deepEqual(p.says(), { meta: 'png · 7 B', note: NO_PREVIEW });
   assert.equal(p.els.box.kids.length, 0);
   assert.deepEqual(p.revoked, p.made);
   p.ql.close();
@@ -761,7 +772,7 @@ test('a late reply or a late body from an earlier open changes nothing', async (
   }
   // The headers arrived in time, the body did not.
   for (const [method, res, value] of [
-    ['arrayBuffer', textReply('AAA'), new TextEncoder().encode('AAA').buffer],
+    ['text', textReply('AAA'), 'AAA'],
     ['blob', imageReply(), new Blob(['x'])],
     ['json', jsonReply(500, {}), { error: 'late' }],
   ]) {
@@ -836,6 +847,10 @@ test('page: file rows get the eye button beside the four actions', () => {
   for (const a of ['dl', 'wg', 'rn', 'del']) assert.ok(render.includes(`<button data-a="${a}"`), a);
   assert.match(PAGE, /^let quickLookOn = false;/m);
   assert.match(fnSource('go'), /ql\.close\(false\)/);
+});
+
+test('page: the footnote about text is hidden under an image', () => {
+  assert.match(PAGE, /^\.qlook:has\(#ql-box img\) \.ql-foot small\{display:none\}$/m);
 });
 
 test('page: the activity log names previews', () => {
