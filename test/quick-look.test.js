@@ -6,6 +6,7 @@ import net from 'node:net';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import vm from 'node:vm';
 import { VIEW_MAX, NO_PREVIEW, viewKind, imageMatches, previewText } from '../view.js';
 
 const SERVER = path.join(import.meta.dirname, '..', 'server.js');
@@ -435,5 +436,325 @@ test('QUICK_LOOK=off turns previews off', async () => {
     put(s, 'a.txt', 'hi');
     assert.equal((await (await s.call('/api/config')).json()).quickLook, true, String(value));
     assert.equal((await view(s, '/a.txt')).status, 200, String(value));
+  }
+});
+
+// --- the panel's script ----------------------------------------------------
+const CLIENT = path.join(import.meta.dirname, '..', 'public', 'quick-look.js');
+const GONE = 'This file is no longer there.';
+const NO_COPY = 'Could not copy to the clipboard.';
+const js = (x) => JSON.parse(JSON.stringify(x));   // vm objects come from another realm
+
+// Just enough of a DOM. textContent is only text, and innerHTML throws.
+class El {
+  constructor(tag, doc) {
+    Object.assign(this, { tag, doc, kids: [], parent: null, own: '', attrs: {}, dataset: {}, className: '', hidden: false, disabled: false });
+    const props = {};
+    this.style = { props, setProperty: (k, v) => { props[k] = String(v); } };
+  }
+  set innerHTML(v) { throw new Error('innerHTML assigned'); }
+  get textContent() { return this.own + this.kids.map((k) => k.textContent).join(''); }
+  set textContent(v) { this.replaceChildren(); this.own = String(v); }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return this.attrs[k] ?? null; }
+  append(...kids) { for (const k of kids) { k.parent = this; this.kids.push(k); } }
+  replaceChildren(...kids) { this.own = ''; this.kids = []; this.append(...kids); }
+  remove() { if (this.parent) this.parent.kids = this.parent.kids.filter((k) => k !== this); this.parent = null; }
+  focus() { this.doc.activeElement = this; }
+  select() { this.focus(); this.doc.selected = this.value; }
+  all(tag) { return this.kids.flatMap((k) => [...(k.tag === tag ? [k] : []), ...k.all(tag)]); }
+}
+
+function browser({ secure = true, copyOk = true } = {}) {
+  const doc = { made: [], copied: [], activeElement: null, selected: null };
+  doc.createElement = (tag) => { doc.made.push(tag); return new El(tag, doc); };
+  doc.body = new El('body', doc);
+  doc.execCommand = () => { if (copyOk) doc.copied.push(doc.selected); return copyOk; };
+  const calls = [], made = [], revoked = [], timers = new Map();
+  let timer = 0;
+  const ctx = {
+    document: doc, TextDecoder, AbortController,
+    window: { isSecureContext: secure },
+    navigator: { clipboard: { writeText: async (t) => { if (!copyOk) throw new Error('denied'); doc.copied.push(t); } } },
+    URL: { createObjectURL: () => { made.push('blob:' + made.length); return made.at(-1); }, revokeObjectURL: (u) => revoked.push(u) },
+    // Replies are released by hand. An aborted request is left pending, so a test can answer it late.
+    fetch: (url, opts) => new Promise((reply, fail) => calls.push({ url, opts, reply, fail })),
+    setTimeout: (fn, ms) => { timers.set(++timer, { fn, ms }); return timer; },
+    clearTimeout: (id) => timers.delete(id),
+  };
+  vm.runInNewContext(fs.readFileSync(CLIENT, 'utf8'), ctx);
+  return { ctx, doc, calls, made, revoked, timers };
+}
+
+function panel(o) {
+  const b = browser(o);
+  const els = Object.fromEntries(['panel', 'name', 'meta', 'note', 'box', 'dl', 'copy', 'close', 'said'].map((k) => [k, new El(k, b.doc)]));
+  els.panel.hidden = true;
+  const changes = [], focused = [];
+  const ql = b.ctx.makeQuickLook({ els, url: (full) => 'view:' + full, size: (n) => n + ' B',
+    changed: (p) => changes.push(p), focusRow: (p) => focused.push(p) });
+  const reply = (i, res) => b.calls[i].reply(res);
+  // Opens a file and answers it.
+  const show = async (name, res, bytes = 9) => {
+    const done = ql.open('/' + name, name, bytes);
+    reply(b.calls.length - 1, res);
+    await done;
+  };
+  const says = () => ({ meta: els.meta.textContent, note: els.note.textContent });
+  return { ...b, els, ql, changes, focused, reply, show, says };
+}
+
+const textReply = (body, { size = Buffer.byteLength(body), truncated = false, invalid = false } = {}) =>
+  new Response(body, { headers: { 'content-type': 'text/plain; charset=utf-8', 'x-file-size': size,
+    'x-preview-truncated': String(truncated), 'x-preview-invalid-utf8': String(invalid) } });
+const imageReply = (type = 'image/png', size = 7) => new Response('picture', { headers: { 'content-type': type, 'x-file-size': size } });
+const jsonReply = (status, body) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+const settle = () => new Promise((r) => setImmediate(r));
+
+test('lines: LF, CRLF, blanks and the final break', () => {
+  const { ctx } = browser();
+  for (const [text, want] of [
+    ['', []], ['a', ['a']], ['a\n', ['a']], ['a\nb', ['a', 'b']], ['a\r\nb\r\n', ['a', 'b']],
+    ['a\r\nb\nc', ['a', 'b', 'c']], ['\n', ['']], ['a\n\n', ['a', '']], ['\n\na\n\nb', ['', '', 'a', '', 'b']],
+  ]) assert.deepEqual(js(ctx.quickLines(text)), want, JSON.stringify(text));
+});
+
+test('lines are drawn in blocks that keep blank lines', () => {
+  const { ctx, doc } = browser();
+  const box = new El('div', doc);
+  ctx.drawLines(box, ['a', '']);
+  assert.equal(box.style.props['--digits'], '1');
+  const [block] = box.kids;
+  assert.equal(block.className, 'ql-block');
+  assert.equal(block.style.props['--n'], '2');
+  const [num, text] = block.kids;
+  assert.deepEqual([num.tag, num.className, num.getAttribute('aria-hidden'), num.textContent], ['pre', 'ql-num', 'true', '1\n2']);
+  assert.deepEqual([text.tag, text.className, text.textContent], ['pre', 'ql-text', 'a\n\n']);
+  ctx.drawLines(box, []);
+  assert.equal(box.kids.length, 0);
+});
+
+test('the button is only for files, and only when switched on', () => {
+  const { ctx } = browser();
+  let opened = 0;
+  const open = () => opened++;
+  assert.equal(ctx.quickLookButton({ name: 'd', dir: true }, true, open), null);
+  assert.equal(ctx.quickLookButton({ name: 'a.txt' }, false, open), null);
+  const b = ctx.quickLookButton({ name: 'a.txt', dir: false }, true, open);
+  assert.deepEqual([b.tag, b.type, b.dataset.a, b.getAttribute('aria-label')], ['button', 'button', 'ql', 'Quick look']);
+  assert.equal(opened, 0);
+  b.onclick();
+  assert.equal(opened, 1);
+});
+
+test('text shows with numbers, and Copy gives the reply exactly', async () => {
+  const p = panel();
+  const text = '\ufeff' + Array.from({ length: 1200 }, (_, i) => 'row ' + i).join('\r\n') + '\r\n';
+  const done = p.ql.open('/a.log', 'a.log', 5);
+  assert.equal(p.els.panel.hidden, false);
+  assert.equal(p.doc.activeElement, p.els.panel);
+  assert.deepEqual([p.els.name.textContent, p.says().meta, p.els.copy.disabled], ['a.log', 'Loading...', true]);
+  assert.equal(p.ql.path, '/a.log');
+  assert.equal(p.calls.length, 1);
+  assert.equal(p.calls[0].url, 'view:/a.log');
+  assert.equal(p.calls[0].opts.cache, 'no-store');
+  assert.equal(p.calls[0].opts.signal.aborted, false);
+  p.reply(0, textReply(text, { size: 4321 }));
+  await done;
+  assert.deepEqual(p.says(), { meta: 'text · 4321 B · 1200 lines · shown in full', note: '' });
+  assert.equal(p.els.box.style.props['--digits'], '4');
+  assert.deepEqual(p.els.box.kids.map((k) => k.style.props['--n']), ['500', '500', '200']);
+  const numbers = p.els.box.kids.flatMap((k) => k.kids[0].textContent.split('\n'));
+  assert.deepEqual([numbers.length, numbers[0], numbers[500], numbers.at(-1)], [1200, '1', '501', '1200']);
+  assert.equal(p.els.copy.disabled, false);
+  await p.els.copy.onclick();
+  assert.deepEqual(p.doc.copied, [text]);
+  assert.equal(p.els.said.textContent, 'Copied');
+  assert.deepEqual([...p.timers.values()].map((t) => t.ms), [2000]);
+  [...p.timers.values()][0].fn();
+  assert.equal(p.els.said.textContent, '');
+});
+
+test('line counts, truncation and invalid UTF-8 are said', async () => {
+  const p = panel();
+  const cut = 'Only the first 1 MB is shown. Download gets the full file.';
+  const bad = 'Some characters are not valid UTF-8 and show as \ufffd.';
+  await p.show('one', textReply('a\n'));
+  assert.equal(p.says().meta, 'text · 2 B · 1 line · shown in full');
+  await p.show('none', textReply(''));
+  assert.equal(p.says().meta, 'text · 0 B · 0 lines · shown in full');
+  assert.equal(p.els.box.kids.length, 0);
+  await p.show('big', textReply('a\nb', { size: 2000000, truncated: true }));
+  assert.deepEqual(p.says(), { meta: 'text · 2000000 B · 2 lines · first 1 MB shown', note: cut });
+  await p.show('latin', textReply('w\ufffdrld', { size: 5, invalid: true }));
+  assert.deepEqual(p.says(), { meta: 'text · 5 B · 1 line · shown in full', note: bad });
+  await p.show('both', textReply('x', { truncated: true, invalid: true }));
+  assert.equal(p.says().note, cut + ' ' + bad);
+});
+
+test('markup in a file or its name stays text', async () => {
+  const p = panel();
+  const text = '<script>alert(1)</script>\n<svg onload="alert(2)"><img src=x onerror=alert(3)>';
+  const name = '<svg onload=alert(4)><script>.txt';
+  await p.show(name, textReply(text));
+  assert.equal(p.els.name.textContent, name);
+  assert.equal(p.els.box.kids[0].kids[1].textContent, text + '\n');
+  assert.deepEqual([...new Set(p.doc.made)].sort(), ['div', 'pre']);
+  await p.show(name, jsonReply(500, { error: '<script>boom</script>' }));
+  assert.equal(p.says().note, 'Could not open this file: <script>boom</script>');
+  assert.deepEqual([...new Set(p.doc.made)].sort(), ['div', 'pre']);
+});
+
+test('failures say what happened and leave Copy off', async () => {
+  const p = panel();
+  const cases = [
+    ['no preview', jsonReply(415, { error: NO_PREVIEW }), '9 B', NO_PREVIEW],
+    ['another type', new Response('%PDF', { headers: { 'content-type': 'application/pdf' } }), '9 B', NO_PREVIEW],
+    ['svg as an image', imageReply('image/svg+xml'), '7 B', NO_PREVIEW],
+    ['gone', jsonReply(404, { error: 'not found' }), '', GONE],
+    ['server error', jsonReply(500, { error: 'could not read the file' }), '', 'Could not open this file: could not read the file'],
+    ['proxy page', new Response('<h1>Bad gateway</h1>', { status: 502 }), '', 'Could not open this file: HTTP 502'],
+  ];
+  for (const [what, res, meta, note] of cases) {
+    await p.show('ok.txt', textReply('earlier'));
+    await p.show(what, res);
+    assert.deepEqual(p.says(), { meta, note }, what);
+    assert.equal(p.els.copy.disabled, true, what);
+    assert.equal(p.els.box.kids.length, 0, what);
+  }
+  const done = p.ql.open('/x', 'x', 1);
+  p.calls.at(-1).fail(new TypeError('Failed to fetch'));
+  await done;
+  assert.deepEqual(p.says(), { meta: '', note: 'Could not open this file: Failed to fetch' });
+  assert.equal(p.els.copy.disabled, true);
+  await p.els.copy.onclick();
+  assert.deepEqual(p.doc.copied, []);
+  assert.equal(p.made.length, 0);
+});
+
+test('an image is fetched once and its URL is revoked once', async () => {
+  const p = panel();
+  for (const type of ['image/png', 'image/jpeg', 'image/gif', 'image/webp']) {
+    await p.show('cat of ' + type, imageReply(type));
+    const [img] = p.els.box.kids;
+    assert.deepEqual([img.tag, img.alt, img.src], ['img', 'cat of ' + type, p.made.at(-1)], type);
+    assert.equal(p.says().meta, 'Loading...');
+    img.onload();
+    assert.deepEqual(p.says(), { meta: 'image · 7 B · shown in full', note: '' });
+    assert.equal(p.els.copy.disabled, true);
+  }
+  assert.equal(p.calls.length, 4);
+  assert.deepEqual(p.revoked, p.made.slice(0, 3));     // replaced
+  p.ql.close();
+  assert.deepEqual(p.revoked, p.made);                 // closed
+  assert.equal(p.els.box.kids.length, 0);
+
+  await p.show('broken.png', imageReply());
+  const [img] = p.els.box.kids;
+  img.onerror();
+  assert.deepEqual(p.says(), { meta: '7 B', note: NO_PREVIEW });
+  assert.equal(p.els.box.kids.length, 0);
+  assert.deepEqual(p.revoked, p.made);
+  p.ql.close();
+  assert.deepEqual(p.revoked, p.made);
+});
+
+test('late image events from an earlier open change nothing', async () => {
+  const p = panel();
+  await p.show('a.png', imageReply());
+  const [img] = p.els.box.kids;
+  await p.show('b.txt', textReply('bee'));
+  const before = p.says();
+  img.onload();
+  img.onerror();
+  assert.deepEqual(p.says(), before);
+  assert.equal(p.els.box.textContent, '1bee\n');
+  assert.deepEqual(p.revoked, p.made);
+});
+
+test('closing while loading', async () => {
+  const p = panel();
+  const done = p.ql.open('/a', 'a', 1);
+  p.els.close.onclick({ type: 'click' });
+  assert.equal(p.calls[0].opts.signal.aborted, true);
+  assert.deepEqual([p.els.panel.hidden, p.ql.path], [true, null]);
+  assert.deepEqual(p.changes, ['/a', null]);
+  assert.deepEqual(p.focused, ['/a']);
+  p.calls[0].fail(new DOMException('aborted', 'AbortError'));
+  await done;
+  assert.equal(p.says().note, '');
+  p.ql.close();                                        // already closed
+  assert.deepEqual([p.changes.length, p.focused.length], [2, 1]);
+  await p.show('b', textReply('b'));
+  p.ql.close(false);
+  assert.deepEqual(p.changes, ['/a', null, '/b', null]);
+  assert.deepEqual(p.focused, ['/a']);
+  assert.deepEqual([p.els.box.kids.length, p.els.copy.disabled], [0, true]);
+});
+
+test('a late reply or a late body from an earlier open changes nothing', async () => {
+  for (const late of [textReply('AAA'), imageReply(), jsonReply(500, { error: 'late' })]) {
+    const p = panel();
+    const a = p.ql.open('/a', 'a', 1);
+    await p.show('b', textReply('BBB'));
+    assert.equal(p.calls[0].opts.signal.aborted, true);
+    const before = p.says();
+    p.reply(0, late);
+    await a;
+    assert.deepEqual(p.says(), before);
+    assert.equal(p.els.box.textContent, '1BBB\n');
+    assert.deepEqual([p.ql.path, p.made.length], ['/b', 0]);
+    assert.deepEqual(p.changes, ['/a', '/b']);
+    assert.deepEqual(p.focused, []);
+  }
+  // The headers arrived in time, the body did not.
+  for (const [method, res, value] of [
+    ['arrayBuffer', textReply('AAA'), new TextEncoder().encode('AAA').buffer],
+    ['blob', imageReply(), new Blob(['x'])],
+    ['json', jsonReply(500, {}), { error: 'late' }],
+  ]) {
+    const p = panel();
+    let release;
+    res[method] = () => new Promise((r) => { release = r; });
+    const a = p.ql.open('/a', 'a', 1);
+    p.reply(0, res);
+    await settle();
+    await p.show('b', textReply('BBB'));
+    const before = p.says();
+    release(value);
+    await a;
+    assert.deepEqual(p.says(), before, method);
+    assert.equal(p.els.box.textContent, '1BBB\n', method);
+    assert.equal(p.made.length, 0, method);
+  }
+});
+
+test('copy: clipboard when secure, a textarea when not, and saying so when blocked', async () => {
+  for (const secure of [true, false]) {
+    const b = browser({ secure });
+    const button = new El('button', b.doc);
+    button.focus();
+    await b.ctx.copyToClipboard('some text');
+    assert.deepEqual(b.doc.copied, ['some text']);
+    assert.equal(b.doc.made.includes('textarea'), !secure);
+    assert.equal(b.doc.body.kids.length, 0);
+    assert.equal(b.doc.activeElement, button);
+
+    const p = panel({ secure, copyOk: false });
+    await p.show('a', textReply('a'));
+    p.els.copy.focus();
+    await p.els.copy.onclick();
+    assert.equal(p.els.said.textContent, NO_COPY);
+    assert.equal(p.doc.body.kids.length, 0);
+    assert.equal(p.doc.activeElement, p.els.copy);
+    await p.show('b', textReply('b'));
+    assert.equal(p.els.said.textContent, '');
+  }
+});
+
+test('the script never builds markup', () => {
+  const src = fs.readFileSync(CLIENT, 'utf8');
+  for (const word of ['innerHTML', 'insertAdjacentHTML', 'document.write', 'iframe', '<object', '<embed']) {
+    assert.equal(src.includes(word), false, word);
   }
 });
