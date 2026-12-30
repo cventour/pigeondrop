@@ -1,6 +1,6 @@
 # What's new
 
-## v1.11.0 — (undated)
+## v1.11.0 — 30 December 2026
 
 - New: **Quick look.** Press the eye button on a file to see a log, text file or image on the page without downloading it first. Text has line numbers and a Copy text button.
 - New: **Large text files show their first 1 MB.** The page says so, and Download still gets the whole file.
