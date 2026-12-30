@@ -846,3 +846,75 @@ test('page: the activity log names previews', () => {
   assert.equal(logDetail({ action: 'view', result: 'completed', truncated: true }), 'completed: first 1 MB');
   assert.equal(logDetail({ action: 'view', result: 'completed' }), 'completed');
 });
+
+// A top-level statement of the page, from its first line to the line closing it.
+const statements = (head) => PAGE.match(new RegExp('^' + head + '[\\s\\S]*?^\\}\\)?.*;$', 'gm')) ?? [];
+const line = (head) => PAGE.match(new RegExp('^' + head + '.*$', 'm'))?.[0] ?? '';
+
+// The page's quick look block, with a stand-in for the panel itself.
+function wiring({ href = 'http://host/', path = '/a.txt', shown = [] } = {}) {
+  const got = { closed: [], focused: [] };
+  const els = {};
+  const $ = (id) => els[id] ??= { id, value: '', focus: () => got.focused.push(id) };
+  const ctx = {
+    $, shown, location: { href }, URL, fmtSize: (n) => n, markOpen: () => {},
+    document: { addEventListener: (type, fn) => got[type] = [...(got[type] || []), fn], querySelector: () => got.dialog ?? null },
+    makeQuickLook: (opts) => { got.opts = opts; return { path, close: (...a) => got.closed.push(a) }; },
+    panel: null, closePanel: () => got.folderClosed = (got.folderClosed || 0) + 1,
+  };
+  const keys = statements("document\\.addEventListener\\('keydown'").filter((s) => s.includes("'Escape'"));
+  vm.runInNewContext([line('const api = '), line('const pathUrl = '), line('const fileUrl = '),
+    ...statements('const ql = makeQuickLook\\('), line("\\$\\('ql-dl'\\)\\.onclick"), ...keys].join('\n'), ctx);
+  // One key press, seen by the listeners in the order the page adds them.
+  const press = (key = 'Escape', target = {}) => {
+    const e = { key, target, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+    for (const fn of got.keydown) fn(e);
+    return e;
+  };
+  return { ctx, got, $, press };
+}
+
+test('page: Escape closes quick look, but not over a dialog or another key', () => {
+  const w = wiring();
+  assert.equal(w.press('Enter').defaultPrevented, false);
+  w.got.dialog = {};
+  w.press();
+  assert.equal(w.got.closed.length, 0);
+  w.got.dialog = null;
+  assert.equal(w.press().defaultPrevented, true);
+  assert.equal(w.got.closed.length, 1);
+  const shut = wiring({ path: null });
+  assert.equal(shut.press().defaultPrevented, false);
+  assert.equal(shut.got.closed.length, 0);
+});
+
+test('page: Escape in a filled filter box is left to the browser', () => {
+  const w = wiring();
+  const search = w.$('search');
+  search.value = 'log';
+  assert.equal(w.press('Escape', search).defaultPrevented, false);
+  assert.equal(w.got.closed.length, 0);
+  search.value = '';
+  w.press('Escape', search);
+  assert.equal(w.got.closed.length, 1);
+});
+
+test('page: one Escape closes one panel', () => {
+  const w = wiring();
+  w.ctx.panel = {};
+  w.press();
+  assert.deepEqual([w.got.closed.length, w.got.folderClosed], [1, undefined]);
+  const shut = wiring({ path: null });
+  shut.ctx.panel = {};
+  shut.press();
+  assert.equal(shut.got.folderClosed, 1);
+});
+
+test('page: focus returns to the row, or to the filter when the row is filtered out', () => {
+  let eyes = 0;
+  const w = wiring({ shown: [{ full: '/a.txt', tr: { querySelector: () => ({ focus: () => eyes++ }) } }] });
+  w.got.opts.focusRow('/a.txt');
+  assert.deepEqual([eyes, w.got.focused], [1, []]);
+  w.got.opts.focusRow('/gone.txt');
+  assert.deepEqual([eyes, w.got.focused], [1, ['search']]);
+});

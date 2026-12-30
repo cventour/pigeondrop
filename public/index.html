@@ -661,11 +661,16 @@ const ql = makeQuickLook({
   size: fmtSize,
   changed: () => markOpen(),
   // Looked up by path, since redrawing replaces the rows.
-  focusRow: (full) => shown.find(r => r.full === full)?.tr.querySelector('[data-a="ql"]')?.focus(),
+  // The filter box stands in when the row is filtered out.
+  focusRow: (full) => (shown.find(r => r.full === full)?.tr.querySelector('[data-a="ql"]') || $('search')).focus(),
 });
 $('ql-dl').onclick = () => { location.href = fileUrl(ql.path); };
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape' && ql.path !== null && !e.defaultPrevented && !document.querySelector('dialog[open]')) ql.close();
+  if (e.key !== 'Escape' || ql.path === null || e.defaultPrevented || document.querySelector('dialog[open]')) return;
+  // In a filled filter box Escape is the browser's, which clears the filter.
+  if (e.target === $('search') && e.target.value) return;
+  e.preventDefault();   // one Escape closes one panel
+  ql.close();
 });
 
 function markOpen() {
@@ -1739,7 +1744,7 @@ $('fp-replace').onchange = (e) => {
 };
 $('fp-cancel').onclick = () => closePanel(true);
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape' && panel && !document.querySelector('dialog[open]')) closePanel(true);
+  if (e.key === 'Escape' && panel && !e.defaultPrevented && !document.querySelector('dialog[open]')) closePanel(true);
 });
 
 $('btn-folder').onclick = () => {
