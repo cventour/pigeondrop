@@ -758,3 +758,39 @@ test('the script never builds markup', () => {
     assert.equal(src.includes(word), false, word);
   }
 });
+
+// --- the page --------------------------------------------------------------
+const PAGE = fs.readFileSync(path.join(import.meta.dirname, '..', 'public', 'index.html'), 'utf8');
+// A top-level function of the page, on one line or up to its closing brace.
+const fnSource = (name) => {
+  const head = `^(?:async )?function ${name}\\(`;
+  return (PAGE.match(new RegExp(head + '.*\\}$', 'm')) || PAGE.match(new RegExp(head + '[\\s\\S]*?^\\}$', 'm')))?.[0] ?? '';
+};
+
+test('page: the panel sits right before the table, with its three buttons', () => {
+  assert.match(PAGE, /<section class="qlook" id="qlook" tabindex="-1" aria-labelledby="ql-title" hidden>(?:(?!<\/section>)[\s\S])*<\/section>\s*<div class="tablewrap">/);
+  for (const [id, label] of [['ql-dl', 'Download'], ['ql-copy', 'Copy text'], ['ql-close', 'Close']]) {
+    assert.match(PAGE, new RegExp(`<button type="button" class="act[^"]*" id="${id}"[^>]*>${label}</button>`), id);
+  }
+  assert.match(PAGE, /<script src="quick-look\.js"><\/script>/);
+});
+
+test('page: file rows get the eye button beside the four actions', () => {
+  const render = fnSource('render');
+  assert.match(render, /quickLookButton\(it, quickLookOn, /);
+  // Once, and after the parent row is done with.
+  assert.equal(render.split('quickLookButton(').length, 2);
+  assert.ok(render.indexOf('quickLookButton(') > render.indexOf('for (const it of sorted(list))'));
+  for (const a of ['dl', 'wg', 'rn', 'del']) assert.ok(render.includes(`<button data-a="${a}"`), a);
+  assert.match(PAGE, /^let quickLookOn = false;/m);
+  assert.match(fnSource('go'), /ql\.close\(false\)/);
+});
+
+test('page: the activity log names previews', () => {
+  assert.match(PAGE, /const ACTION_LABEL = \{[^}]*\bview:'view'/);
+  const source = PAGE.match(/^const logDetail = [\s\S]*?;$/m)[0];
+  const logDetail = vm.runInNewContext(source + '\nlogDetail');
+  assert.equal(logDetail({ action: 'view', result: 'no_preview' }), 'no preview');
+  assert.equal(logDetail({ action: 'view', result: 'completed', truncated: true }), 'completed: first 1 MB');
+  assert.equal(logDetail({ action: 'view', result: 'completed' }), 'completed');
+});
