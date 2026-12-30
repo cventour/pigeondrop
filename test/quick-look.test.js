@@ -846,7 +846,6 @@ test('page: file rows get the eye button beside the four actions', () => {
   assert.ok(render.indexOf('quickLookButton(') > render.indexOf('for (const it of sorted(list))'));
   for (const a of ['dl', 'wg', 'rn', 'del']) assert.ok(render.includes(`<button data-a="${a}"`), a);
   assert.match(PAGE, /^let quickLookOn = false;/m);
-  assert.match(fnSource('go'), /ql\.close\(false\)/);
 });
 
 test('page: the footnote about text is hidden under an image', () => {
@@ -932,4 +931,69 @@ test('page: focus returns to the row, or to the filter when the row is filtered 
   assert.deepEqual([eyes, w.got.focused], [1, []]);
   w.got.opts.focusRow('/gone.txt');
   assert.deepEqual([eyes, w.got.focused], [1, ['search']]);
+});
+
+test('page: the config reply turns the buttons on and redraws a listed folder', async () => {
+  const [source] = statements("fetch\\(api\\('api/config'\\)\\)");
+  const run = async (config, shown) => {
+    let renders = 0;
+    const ctx = {
+      shown, quickLookOn: false, folderCfg: null, document: {}, api: (p) => p, $: () => ({}), render: () => renders++,
+      fetch: async () => ({ json: async () => config }),
+    };
+    vm.runInNewContext(source, ctx);
+    await settle();
+    return [ctx.quickLookOn, renders];
+  };
+  assert.deepEqual(await run({ quickLook: true }, [{}]), [true, 1]);
+  assert.deepEqual(await run({ quickLook: true }, []), [true, 0]);    // the listing draws them
+  assert.deepEqual(await run({ quickLook: false }, []), [false, 0]);
+  assert.deepEqual(await run({}, []), [false, 0]);
+});
+
+test('page: a preview is asked for under the page\'s own path, encoded', () => {
+  const full = '/a b/#1/why?/100%/\u03b1.txt';
+  const want = 'view/a%20b/%231/why%3F/100%25/%CE%B1.txt';
+  for (const href of ['http://host/drop', 'http://host/drop/']) {
+    assert.equal(wiring({ href }).got.opts.url(full), 'http://host/drop/api/' + want);
+  }
+});
+
+test('page: Download fetches the open file', () => {
+  const w = wiring({ href: 'http://host/drop/', path: '/a b.txt' });
+  w.$('ql-dl').onclick();
+  assert.equal(w.ctx.location.href, 'http://host/drop/api/download/a%20b.txt');
+});
+
+test('page: changing folder closes quick look', async () => {
+  const closed = [];
+  const ctx = { ql: { close: (...a) => closed.push(a) }, cwd: '/', selected: new Set(), $: () => ({}), refresh: async () => {} };
+  await vm.runInNewContext(fnSource('go') + "\ngo('/sub')", ctx);
+  assert.deepEqual(closed, [[false]]);
+});
+
+test('page: renaming or deleting the open file closes quick look, once it has worked', async () => {
+  for (const [name, call] of [['rename', "rename('/a.txt', 'a.txt')"], ['remove', "remove('/a.txt', 'a.txt', false)"]]) {
+    for (const [open, works, want] of [['/a.txt', true, [[false]]], ['/a.txt', false, []], ['/b.txt', true, []]]) {
+      const closed = [];
+      const ctx = {
+        ql: { path: open, close: (...a) => closed.push(a) },
+        ask: async () => 'new.txt', post: async () => { if (!works) throw new Error('no'); },
+        say: () => {}, refresh: () => {}, txt: (t) => t, strong: (t) => t, nameRules: null,
+      };
+      await vm.runInNewContext(fnSource(name) + '\n' + call, ctx);
+      assert.deepEqual(closed, want, `${name}, ${open} open, ${works ? 'worked' : 'failed'}`);
+    }
+  }
+});
+
+test('page: a redrawn listing marks the open row again', () => {
+  let marked = 0;
+  const node = () => ({ querySelector: () => ({}) });
+  vm.runInNewContext(fnSource('render') + '\nrender()', {
+    drawSortHeads: () => {}, drawSelection: () => {}, markOpen: () => marked++, sorted: (l) => l,
+    rows: { append: () => {} }, document: { createElement: node }, $: () => ({ value: '' }),
+    cwd: '/sub', items: [], shown: [], selected: new Set(), ICON: {},
+  });
+  assert.equal(marked, 1);
 });
