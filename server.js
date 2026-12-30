@@ -1391,13 +1391,21 @@ async function upload(req, res, rel, q) {
   }
 }
 
-async function download(req, res, rel) {
+// The file a read route was asked for, or how to refuse it. One place, so no
+// two routes can answer the same path differently.
+async function resolveFile(rel) {
   const full = safe(rel);
-  if (!full) return json(res, 400, { error: 'bad path' });
-  if (isPartialName(path.basename(full))) return json(res, 404, { error: 'not found' });
+  if (!full) return { code: 400, error: 'bad path' };
+  if (isPartialName(path.basename(full))) return { code: 404, error: 'not found' };
   let st;
-  try { st = await fsp.stat(full); } catch { return json(res, 404, { error: 'not found' }); }
-  if (st.isDirectory()) return json(res, 400, { error: 'is a directory' });
+  try { st = await fsp.stat(full); } catch { return { code: 404, error: 'not found' }; }
+  if (st.isDirectory()) return { code: 400, error: 'is a directory' };
+  return { full, st };
+}
+
+async function download(req, res, rel) {
+  const { full, st, code, error } = await resolveFile(rel);
+  if (code) return json(res, code, { error });
   // Logged when the response ends, so the line says whether it got there.
   let sent = 0;
   res.on('close', () => logActivity(req, 'download', { path: relPath(full), size: st.size,
