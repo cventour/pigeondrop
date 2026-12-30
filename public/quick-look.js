@@ -82,12 +82,17 @@ function makeQuickLook({ els, url, size, changed, focusRow }) {
     els.copy.disabled = true;
     say('');
   };
-  const show = (meta, note = '') => { els.meta.textContent = meta; els.note.textContent = note; };
+  const fill = (meta, note) => { els.meta.textContent = meta; els.note.textContent = note; };
+  // The panel was focused while still small, so bring what it grew into on screen.
+  const show = (meta, note = '') => { fill(meta, note); els.panel.scrollIntoView({ block: 'nearest' }); };
+  // The box keeps the last file's offset, and only takes a new one once it has content.
+  const rewind = () => { els.box.scrollTop = 0; els.box.scrollLeft = 0; };
 
   function showText(body, headers, bytes) {
     text = body;
     const lines = quickLines(body);
     drawLines(els.box, lines);
+    rewind();
     const cut = headers.get('x-preview-truncated') === 'true';
     const notes = [];
     if (cut) notes.push('Only the first 1 MB is shown. Download gets the full file.');
@@ -101,7 +106,11 @@ function makeQuickLook({ els, url, size, changed, focusRow }) {
     objectUrl = URL.createObjectURL(blob);
     const img = document.createElement('img');
     img.alt = name;
-    img.onload = () => { if (t === token) show(`image · ${size(bytes)} · shown in full`); };
+    img.onload = () => {
+      if (t !== token) return;
+      rewind();
+      show(`image · ${size(bytes)} · shown in full`);
+    };
     img.onerror = () => {
       if (t !== token) return;
       img.remove();
@@ -110,6 +119,7 @@ function makeQuickLook({ els, url, size, changed, focusRow }) {
     };
     img.src = objectUrl;
     els.box.append(img);
+    rewind();
   }
 
   async function open(full, name, bytes) {
@@ -120,7 +130,7 @@ function makeQuickLook({ els, url, size, changed, focusRow }) {
     path = full;
     els.panel.hidden = false;
     els.name.textContent = name;
-    show('Loading...');
+    fill('Loading...', '');
     els.panel.focus();
     if (was !== full) changed(full);
 

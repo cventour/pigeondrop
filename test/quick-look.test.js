@@ -462,6 +462,7 @@ class El {
   remove() { if (this.parent) this.parent.kids = this.parent.kids.filter((k) => k !== this); this.parent = null; }
   focus() { this.doc.activeElement = this; }
   select() { this.focus(); this.doc.selected = this.value; }
+  scrollIntoView(o) { this.scrolled = [...(this.scrolled || []), o.block]; }
   all(tag) { return this.kids.flatMap((k) => [...(k.tag === tag ? [k] : []), ...k.all(tag)]); }
 }
 
@@ -590,6 +591,57 @@ test('line counts, truncation and invalid UTF-8 are said', async () => {
   assert.deepEqual(p.says(), { meta: 'text · 5 B · 1 line · shown in full', note: bad });
   await p.show('both', textReply('x', { truncated: true, invalid: true }));
   assert.equal(p.says().note, cut + ' ' + bad);
+});
+
+// Notes what was in the box each time an offset was reset: an empty box forgets it.
+const watchScroll = (box) => {
+  const resets = [];
+  for (const k of ['scrollTop', 'scrollLeft']) {
+    Object.defineProperty(box, k, { set: (v) => resets.push([k, v, box.kids.map((x) => x.tag).join()]) });
+  }
+  return resets;
+};
+const rewound = (tag) => [['scrollTop', 0, tag], ['scrollLeft', 0, tag]];
+
+test('new content starts at its top left', async () => {
+  const p = panel();
+  const resets = watchScroll(p.els.box);
+  await p.show('a.txt', textReply('a'));
+  assert.deepEqual(resets.splice(0), rewound('div'));
+  await p.show('a.png', imageReply());
+  assert.deepEqual(resets.splice(0), rewound('img'));
+  p.els.box.kids[0].onload();
+  assert.deepEqual(resets.splice(0), rewound('img'));
+});
+
+test('the panel is scrolled into view once it has something to show', async () => {
+  const p = panel();
+  const times = () => (p.els.panel.scrolled || []).splice(0);
+  const done = p.ql.open('/a', 'a', 1);
+  assert.deepEqual(times(), []);                       // still loading
+  p.reply(0, textReply('a'));
+  await done;
+  assert.deepEqual(times(), ['nearest']);
+  for (const res of [jsonReply(404, {}), jsonReply(415, {}), jsonReply(500, {})]) {
+    await p.show('b', res);
+    assert.deepEqual(times(), ['nearest'], String(res.status));
+  }
+  await p.show('c.png', imageReply());
+  assert.deepEqual(times(), []);                       // no size until it loads
+  const [img] = p.els.box.kids;
+  img.onload();
+  assert.deepEqual(times(), ['nearest']);
+  img.onerror();
+  assert.deepEqual(times(), ['nearest']);
+
+  const late = p.ql.open('/d', 'd', 1);
+  await p.show('e', textReply('e'));
+  times();
+  p.reply(p.calls.length - 2, textReply('d'));
+  await late;
+  img.onload();
+  p.ql.close();
+  assert.deepEqual(times(), []);
 });
 
 test('markup in a file or its name stays text', async () => {

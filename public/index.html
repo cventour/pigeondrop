@@ -193,11 +193,15 @@ button.act[hidden]{display:none}
 #ql-meta,#ql-note{margin:0 0 8px;font-family:var(--mono);font-size:.76rem;color:var(--steel-faint)}
 #ql-note{color:var(--amber)}
 #ql-meta:empty,#ql-note:empty,#ql-box:empty{display:none}
+/* One column as wide as the widest block, so every block's numbers stay in view
+   sideways. */
 #ql-box{max-height:50vh;overflow:auto;border:1px solid var(--rule);background:var(--rail);
-  font-family:var(--mono);font-size:.8rem}
+  font-family:var(--mono);font-size:.8rem;
+  display:grid;grid-template-columns:minmax(100%,max-content)}
+#ql-box:has(img){display:block}   /* or an image would widen the column */
 /* Off-screen blocks are not laid out: their height comes from the line count,
    and their width is remembered so the sideways scroll keeps its length. */
-.ql-block{display:flex;width:max-content;min-width:100%;content-visibility:auto;
+.ql-block{display:flex;content-visibility:auto;
   contain-intrinsic-size:auto 0px auto calc(var(--n) * 20px)}
 #ql-box pre{flex:none;margin:0;font:inherit;line-height:20px;white-space:pre}
 #ql-box .ql-num{position:sticky;left:0;box-sizing:content-box;width:calc(var(--digits) * 1ch);
