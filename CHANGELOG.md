@@ -1,5 +1,9 @@
 # What's new
 
+## v1.11.0 — (undated)
+
+- Changed: **Browsers are told not to guess file types.** Every answer from Pigeondrop now carries that instruction.
+
 ## v1.10.1 — 15 December 2026
 
 - Fixed: **A bad web address no longer stops Pigeondrop.** A request with a broken address gets a plain "bad path" answer again, and Pigeondrop keeps running for everyone else. Version 1.10.0 was missing this fix.

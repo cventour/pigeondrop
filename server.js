@@ -1636,6 +1636,8 @@ async function serveStatic(res, urlPath) {
 
 // --- server ----------------------------------------------------------------
 const server = http.createServer(async (req, res) => {
+  // No response may be read as a type other than the one it declares.
+  res.setHeader('x-content-type-options', 'nosniff');
   // A target that cannot be parsed or decoded is refused on every route. This
   // runs before the router's try, so an exception here would end the process.
   // It is not logged: it matches no route, so there is no action to record.
